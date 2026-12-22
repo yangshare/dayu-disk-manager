@@ -2,7 +2,9 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
 import { useScanStore } from './scan'
-import type { ChildPage, ScanDriveResult, ScanInvalidatedEvent, ScanSnapshot, TreeNode } from '../ipc/types'
+import type {
+  ChildPage, ScanDriveResult, ScanInvalidatedEvent, ScanPatchedEvent, ScanSnapshot, TreeNode,
+} from '../ipc/types'
 
 const mocks = vi.hoisted(() => ({
   scanDrive: vi.fn(),
@@ -15,6 +17,7 @@ const mocks = vi.hoisted(() => ({
   onProgress: vi.fn(),
   onScanProgress: vi.fn(),
   onScanInvalidated: vi.fn(),
+  onScanPatched: vi.fn(),
 }))
 
 vi.mock('../ipc/invoke', () => ({ ipc: mocks }))
@@ -22,6 +25,7 @@ vi.mock('../ipc/events', () => ({
   onProgress: mocks.onProgress,
   onScanProgress: mocks.onScanProgress,
   onScanInvalidated: mocks.onScanInvalidated,
+  onScanPatched: mocks.onScanPatched,
 }))
 
 function node(path: string, depth = 0): TreeNode {
@@ -81,6 +85,7 @@ function page(items: TreeNode[], nextOffset: number | null): ChildPage {
 }
 
 let invalidationHandler: ((event: ScanInvalidatedEvent) => void) | undefined
+let patchedHandler: ((event: ScanPatchedEvent) => void) | undefined
 
 beforeEach(() => {
   setActivePinia(createPinia())
@@ -96,7 +101,12 @@ beforeEach(() => {
     invalidationHandler = handler
     return vi.fn()
   })
+  mocks.onScanPatched.mockImplementation(async (handler: (event: ScanPatchedEvent) => void) => {
+    patchedHandler = handler
+    return vi.fn()
+  })
   invalidationHandler = undefined
+  patchedHandler = undefined
   vi.stubGlobal('confirm', vi.fn(() => true))
 })
 
@@ -110,6 +120,23 @@ describe('scan 状态机', () => {
     expect(store.roots).toHaveLength(1)
     expect(store.rootFileSummary?.directFileCount).toBe(1)
     expect(store.loading).toBe(false)
+  })
+
+  it('扫描开始时记录开始时间，结束后仍保留', async () => {
+    let resolveScan: (value: ScanDriveResult) => void = () => {}
+    mocks.scanDrive.mockReturnValueOnce(new Promise<ScanDriveResult>((resolve) => { resolveScan = resolve }))
+    const store = useScanStore()
+
+    const pending = store.scan('mft')
+    expect(store.loading).toBe(true)
+    expect(typeof store.scanStartedAt).toBe('number')
+
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    resolveScan(complete('scan-2'))
+    await pending
+
+    expect(store.loading).toBe(false)
+    expect(typeof store.scanStartedAt).toBe('number')
   })
 
   it('接受提权后调用 restartElevated，成功时不继续 filesystem', async () => {
@@ -268,5 +295,92 @@ describe('失效与异步分页', () => {
     expect(store.pages['C:\\root']?.items).toHaveLength(1)
     expect(store.expandedKeys.has('C:\\root')).toBe(true)
     expect(store.highlightedPath).toBe('C:\\root\\child')
+  })
+
+  it('迁移补丁事件局部更新快照与分页缓存且不触发重扫', async () => {
+    const root = {
+      ...node('C:\\A', 0), sizeBytes: 1000, childCount: 2, fileCount: 10, dirCount: 3,
+    }
+    mocks.scanDrive.mockResolvedValueOnce({
+      kind: 'complete', snapshot: snapshot('scan-1', 'mft', [root]),
+    })
+    const store = useScanStore()
+    await store.scan('mft')
+    expect(patchedHandler).toBeDefined()
+
+    const s = {
+      ...node('C:\\A\\S', 1), sizeBytes: 600, childCount: 1, fileCount: 6, dirCount: 2,
+      matchedPreset: 'p1',
+    }
+    const b = {
+      ...node('C:\\A\\B', 1), sizeBytes: 400, childCount: 0, fileCount: 4, dirCount: 1,
+    }
+    mocks.expandNode.mockResolvedValueOnce(page([s, b], null))
+    await store.toggleNode('C:\\A')
+    mocks.expandNode.mockResolvedValueOnce(page([
+      { ...node('C:\\A\\S\\Deep', 2), sizeBytes: 100, childCount: 0 },
+    ], null))
+    await store.toggleNode('C:\\A\\S')
+    store.highlightedPath = 'C:\\A\\S\\Deep'
+
+    const migratedS = {
+      ...s,
+      sizeBytes: 0, linkedTargetSizeBytes: 600, fileCount: 0, dirCount: 1,
+      isReparse: true, reparseTag: 0xA0000003, isJunction: true,
+      scanStatus: 'migrated' as const, migrationId: 'm1',
+      childCount: 0, filteredChildCount: 0,
+    }
+    const updatedA = {
+      ...root, sizeBytes: 400, fileCount: 4, dirCount: 2,
+      scanStatus: 'contains_migrated' as const,
+    }
+    patchedHandler!({
+      scanId: 'scan-1',
+      roots: [updatedA],
+      updatedNodes: [migratedS, updatedA],
+      recommended: [b],
+      removedPrefix: 'C:\\A\\S',
+    })
+
+    expect(mocks.scanDrive).toHaveBeenCalledTimes(1)
+    expect(store.loading).toBe(false)
+    expect(store.roots[0]?.sizeBytes).toBe(400)
+    expect(store.roots[0]?.scanStatus).toBe('contains_migrated')
+    expect(store.pages['C:\\A']?.items.map((item) => item.path)).toEqual([
+      'C:\\A\\S', 'C:\\A\\B',
+    ])
+    expect(store.pages['C:\\A']?.items[0]?.scanStatus).toBe('migrated')
+    expect(store.pages['C:\\A\\S']).toBeUndefined()
+    expect(store.expandedKeys.has('C:\\A')).toBe(true)
+    expect(store.expandedKeys.has('C:\\A\\S')).toBe(false)
+    expect(store.recommended).toEqual([b])
+    expect(store.highlightedPath).toBe(null)
+  })
+
+  it('补丁事件忽略旧 scanId 或后台重扫中的事件', async () => {
+    const store = useScanStore()
+    await store.scan('mft')
+    const oldRoots = store.roots
+
+    patchedHandler!({
+      scanId: 'other', roots: [], updatedNodes: [], recommended: [], removedPrefix: 'C:\\root',
+    })
+    expect(store.roots).toBe(oldRoots)
+
+    let resolveScan: (value: ScanDriveResult) => void = () => {}
+    mocks.scanDrive.mockReturnValueOnce(new Promise<ScanDriveResult>((resolve) => {
+      resolveScan = resolve
+    }))
+    const scanning = store.scan('mft')
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    patchedHandler!({
+      scanId: 'scan-1', roots: [], updatedNodes: [], recommended: [], removedPrefix: 'C:\\root',
+    })
+    expect(store.loading).toBe(true)
+    expect(store.roots).toBe(oldRoots)
+
+    resolveScan(complete('scan-2'))
+    await scanning
+    expect(store.scanId).toBe('scan-2')
   })
 })

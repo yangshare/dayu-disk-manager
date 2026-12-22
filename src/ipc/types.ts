@@ -185,6 +185,14 @@ export interface ScanInvalidatedEvent {
   autoRescan: boolean
 }
 
+export interface ScanPatchedEvent {
+  scanId: string
+  roots: TreeNode[]
+  updatedNodes: TreeNode[]
+  recommended: TreeNode[]
+  removedPrefix: string
+}
+
 export function formatSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`
   const units = ['KB', 'MB', 'GB', 'TB']

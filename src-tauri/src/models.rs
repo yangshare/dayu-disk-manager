@@ -342,6 +342,23 @@ pub struct ScanInvalidatedEvent {
     pub auto_rescan: bool,
 }
 
+// ===== Scan patched event (后端 emit -> 前端) =====
+
+/// 迁移成功后的局部补丁事件载荷。前端监听 `dayu://scan-patched`。
+///
+/// `scan_id` 与当前快照一致时，前端用 `roots` / `recommended` 覆盖，并把
+/// `updated_nodes` 替换进已加载的分页缓存；`removed_prefix`（被迁移源目录的
+/// 展示路径）之下的缓存页与展开状态清除，整个过程不触发整树重扫。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScanPatchedEvent {
+    pub scan_id: String,
+    pub roots: Vec<TreeNode>,
+    pub updated_nodes: Vec<TreeNode>,
+    pub recommended: Vec<TreeNode>,
+    pub removed_prefix: String,
+}
+
 // ===== Precheck =====
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

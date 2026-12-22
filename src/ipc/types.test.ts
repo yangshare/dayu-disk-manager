@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import fixture from './__fixtures__/scan-contract.json'
 import type {
   CurrentPhase, FastScanFailure, ScanDriveResult, ScanInvalidatedEvent,
-  ScanMode, ScanProgressEvent, ScanSource,
+  ScanMode, ScanPatchedEvent, ScanProgressEvent, ScanSource,
 } from './types'
 import { formatSize } from './types'
 
@@ -56,6 +56,17 @@ describe('Rust IPC JSON 合约', () => {
       { reason: 'migrated', autoRescan: true },
       { reason: 'restored', autoRescan: false },
     ])
+  })
+
+  it('解码迁移补丁事件的 camelCase 字段', () => {
+    const events = fixture.patchedEvents as ScanPatchedEvent[]
+    expect(events).toEqual([{
+      scanId: 'fixture-scan',
+      roots: [],
+      updatedNodes: [],
+      recommended: [],
+      removedPrefix: 'C:\\Users\\sample',
+    }])
   })
 })
 

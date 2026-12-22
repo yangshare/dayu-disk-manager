@@ -1,0 +1,147 @@
+// @vitest-environment jsdom
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { flushPromises, mount } from '@vue/test-utils'
+import type { CloseRequestedEvent } from '@tauri-apps/api/window'
+
+const mocks = vi.hoisted(() => ({
+  onCloseRequested: vi.fn(),
+  destroy: vi.fn(),
+  close: vi.fn(),
+  ask: vi.fn(),
+  takeStartupScanIntent: vi.fn(),
+  checkForUpdates: vi.fn(),
+}))
+
+vi.mock('@tauri-apps/api/core', () => ({ isTauri: () => true }))
+vi.mock('@tauri-apps/api/window', () => ({
+  getCurrentWindow: () => ({
+    onCloseRequested: mocks.onCloseRequested,
+    destroy: mocks.destroy,
+    close: mocks.close,
+    startDragging: vi.fn(),
+    minimize: vi.fn(),
+    toggleMaximize: vi.fn(),
+  }),
+}))
+vi.mock('@tauri-apps/plugin-dialog', () => ({ ask: mocks.ask }))
+vi.mock('vue-router', () => ({
+  RouterView: { name: 'RouterView', render: () => null },
+  RouterLink: { name: 'RouterLink', render: () => null },
+}))
+vi.mock('./ipc/invoke', () => ({
+  ipc: { takeStartupScanIntent: mocks.takeStartupScanIntent },
+}))
+vi.mock('./ipc/events', () => ({
+  onScanProgress: vi.fn(async () => () => {}),
+  onScanInvalidated: vi.fn(async () => () => {}),
+  onScanPatched: vi.fn(async () => () => {}),
+}))
+vi.mock('./composables/useUpdater', () => ({
+  checkForUpdates: mocks.checkForUpdates,
+}))
+
+import App from './App.vue'
+import { useScanStore } from './stores/scan'
+import { useMigrateStore } from './stores/migrate'
+
+let closeHandler: ((event: CloseRequestedEvent) => void | Promise<void>) | null = null
+
+beforeEach(async () => {
+  const { createPinia, setActivePinia } = await import('pinia')
+  setActivePinia(createPinia())
+  vi.clearAllMocks()
+  closeHandler = null
+  mocks.onCloseRequested.mockReset().mockImplementation(async (handler: typeof closeHandler) => {
+    closeHandler = handler
+    return vi.fn()
+  })
+  mocks.ask.mockReset().mockResolvedValue(false)
+  mocks.takeStartupScanIntent.mockReset().mockResolvedValue(false)
+  mocks.checkForUpdates.mockReset().mockResolvedValue(undefined)
+  mocks.destroy.mockReset().mockResolvedValue(undefined)
+  mocks.close.mockReset().mockResolvedValue(undefined)
+})
+
+async function mountApp() {
+  const wrapper = mount(App)
+  await flushPromises()
+  return wrapper
+}
+
+function closeEvent() {
+  return { preventDefault: vi.fn() } as unknown as CloseRequestedEvent
+}
+
+describe('App 关闭窗口确认', () => {
+  it('注册关闭拦截；用户取消时阻止关闭且不销毁窗口', async () => {
+    await mountApp()
+    expect(closeHandler).not.toBeNull()
+
+    const event = closeEvent()
+    mocks.ask.mockResolvedValueOnce(false)
+    await closeHandler!(event)
+
+    expect(event.preventDefault).toHaveBeenCalled()
+    expect(mocks.ask).toHaveBeenCalledWith(
+      '确定要关闭大禹磁盘管理器吗？',
+      expect.objectContaining({ title: '关闭确认', okLabel: '关闭', cancelLabel: '取消', kind: 'info' }),
+    )
+    expect(mocks.destroy).not.toHaveBeenCalled()
+  })
+
+  it('用户确认后销毁窗口完成关闭', async () => {
+    await mountApp()
+    mocks.ask.mockResolvedValueOnce(true)
+
+    await closeHandler!(closeEvent())
+
+    expect(mocks.destroy).toHaveBeenCalledTimes(1)
+  })
+
+  it('扫描进行中提示将中断扫描', async () => {
+    useScanStore().loading = true
+    await mountApp()
+    mocks.ask.mockResolvedValueOnce(false)
+
+    await closeHandler!(closeEvent())
+
+    expect(mocks.ask).toHaveBeenCalledWith(
+      '正在扫描中，关闭窗口将中断扫描。确定要关闭吗？',
+      expect.objectContaining({ kind: 'warning' }),
+    )
+  })
+
+  it('迁移进行中提示将中断迁移', async () => {
+    useMigrateStore().running = true
+    await mountApp()
+    mocks.ask.mockResolvedValueOnce(false)
+
+    await closeHandler!(closeEvent())
+
+    expect(mocks.ask).toHaveBeenCalledWith(
+      '正在迁移中，关闭窗口将中断迁移。确定要关闭吗？',
+      expect.objectContaining({ kind: 'warning' }),
+    )
+  })
+
+  it('确认框未关闭时重复触发关闭不会叠加多个弹窗', async () => {
+    await mountApp()
+    let resolveAsk: (value: boolean) => void = () => {}
+    mocks.ask.mockReturnValueOnce(new Promise<boolean>((resolve) => { resolveAsk = resolve }))
+
+    const first = closeHandler!(closeEvent())
+    const second = closeHandler!(closeEvent())
+    expect(mocks.ask).toHaveBeenCalledTimes(1)
+
+    resolveAsk(false)
+    await first
+    await second
+    expect(mocks.destroy).not.toHaveBeenCalled()
+  })
+
+  it('点击标题栏关闭按钮调用窗口 close，由关闭拦截统一确认', async () => {
+    const wrapper = await mountApp()
+    await wrapper.get('.traffic-close').trigger('click')
+    expect(mocks.close).toHaveBeenCalledTimes(1)
+  })
+})

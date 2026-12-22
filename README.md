@@ -3,7 +3,9 @@
 
 **dayu-disk-manager** 是一款 Windows 磁盘治理桌面工具，核心功能是通过 **junction（目录联接）** 把 C 盘的大体积目录迁移到其他盘，并在原位建立链接，从而释放 C 盘空间。项目名取"大禹治水"之意——疏导归流，而非东搬西塞。
 
-<img width="1920" height="1032" alt="image" src="https://github.com/user-attachments/assets/9c0a9c7b-c357-4641-9be8-a263d3e190c0" />
+[![大禹磁盘管理器宣传片预览](promo/out/promo-preview.gif)](promo/out/dayu-disk-manager-promo.mp4)
+
+*点击预览图观看完整宣传片（1 分 19 秒，含配音与配乐；分镜见 [promo/script.md](promo/script.md)）*
 
 **定位：** 面向懂一点电脑的用户。有图形界面但保留专业控制力，介于傻瓜式"C 盘搬家"和极客命令行工具之间。预设常见场景 + 支持自定义目录，默认安全（可预览、可还原）。
 

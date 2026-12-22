@@ -6,7 +6,7 @@
 
 use dayu_disk_manager_lib::models::{
     CurrentPhase, FastScanFailure, ScanDriveResult, ScanInvalidatedEvent, ScanMode,
-    ScanProgressEvent, ScanSource,
+    ScanPatchedEvent, ScanProgressEvent, ScanSource,
 };
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -158,6 +158,21 @@ fn fixture_mirrors_rust_scan_contract() {
         "ScanInvalidatedEvent fixture 漂移：\n  expected (fixture): {invalidated_expected}\n  actual (Rust):       {invalidated_actual}",
     );
 
+    // ScanPatchedEvent。
+    let patched = ScanPatchedEvent {
+        scan_id: "fixture-scan".into(),
+        roots: Vec::new(),
+        updated_nodes: Vec::new(),
+        recommended: Vec::new(),
+        removed_prefix: r"C:\Users\sample".into(),
+    };
+    let patched_actual: Value = serde_json::to_value(&[patched]).unwrap();
+    let patched_expected = fixture["patchedEvents"].clone();
+    assert_eq!(
+        patched_actual, patched_expected,
+        "ScanPatchedEvent fixture 漂移：\n  expected (fixture): {patched_expected}\n  actual (Rust):       {patched_actual}",
+    );
+
     // 完整性自检：fixture 不应为空对象。
     assert!(fixture.is_object(), "fixture 必须为 JSON object");
     let key_count = fixture.as_object().unwrap().len();
@@ -208,6 +223,11 @@ fn fixture_extra_keys_not_silently_ignored() {
         2,
         fixture["invalidatedEvents"].as_array().unwrap().len(),
         "ScanInvalidatedEvent fixture 应有 2 个组合",
+    );
+    assert_eq!(
+        1,
+        fixture["patchedEvents"].as_array().unwrap().len(),
+        "ScanPatchedEvent fixture 应有 1 个组合",
     );
 }
 

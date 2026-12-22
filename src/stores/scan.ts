@@ -4,9 +4,9 @@ import { isTauri } from '@tauri-apps/api/core'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import type { UnlistenFn } from '@tauri-apps/api/event'
 import { ipc } from '../ipc/invoke'
-import { onScanInvalidated, onScanProgress } from '../ipc/events'
+import { onScanInvalidated, onScanPatched, onScanProgress } from '../ipc/events'
 import type {
-  FastScanFailure, RootFileSummary, ScanInvalidatedEvent, ScanMode,
+  FastScanFailure, RootFileSummary, ScanInvalidatedEvent, ScanMode, ScanPatchedEvent,
   ScanProgressEvent, ScanSnapshot, ScanSource, TreeNode, ChildPage,
 } from '../ipc/types'
 import { isStaleScanError } from '../ipc/types'
@@ -67,6 +67,7 @@ export const useScanStore = defineStore('scan', () => {
   const invalidated = ref(false)
   const loading = ref(false)
   const cancelling = ref(false)
+  const scanStartedAt = ref<number | null>(null)
   const progress = ref<ScanProgressEvent | null>(null)
   const error = ref<string | null>(null)
   const hasScanned = ref(false)
@@ -76,6 +77,7 @@ export const useScanStore = defineStore('scan', () => {
   const pageRequests = new Map<string, Promise<ChildPage | null>>()
   let progressUnlisten: UnlistenFn | undefined
   let invalidatedUnlisten: UnlistenFn | undefined
+  let patchedUnlisten: UnlistenFn | undefined
 
   function clearSnapshot() {
     roots.value = []
@@ -128,6 +130,46 @@ export const useScanStore = defineStore('scan', () => {
     if (!wasLoading) scheduleAutoRescan()
   }
 
+  function isPathAtOrUnder(path: string, prefix: string): boolean {
+    const normalizedPath = path.toLowerCase()
+    const normalizedPrefix = prefix.toLowerCase()
+    return normalizedPath === normalizedPrefix
+      || normalizedPath.startsWith(`${normalizedPrefix}\\`)
+  }
+
+  function handlePatched(event: ScanPatchedEvent) {
+    const id = scanId.value
+    // 后台重扫/已失效/旧快照的补丁事件一律忽略，避免污染新快照或复活旧树。
+    if (!id || loading.value || invalidated.value || event.scanId !== id) return
+    const updates = new Map(
+      event.updatedNodes.map((updated) => [updated.path.toLowerCase(), updated]),
+    )
+    roots.value = event.roots
+    recommended.value = event.recommended
+    const nextPages: Record<string, ChildPage> = {}
+    for (const [parentPath, page] of Object.entries(pages.value)) {
+      if (isPathAtOrUnder(parentPath, event.removedPrefix)) continue
+      nextPages[parentPath] = {
+        ...page,
+        items: page.items.map((item) => updates.get(item.path.toLowerCase()) ?? item),
+      }
+    }
+    pages.value = nextPages
+    const nextExpandedKeys = new Set<string>()
+    for (const key of expandedKeys.value) {
+      if (!isPathAtOrUnder(key, event.removedPrefix)) nextExpandedKeys.add(key)
+    }
+    expandedKeys.value = nextExpandedKeys
+    const nextExpanded = new Map(expanded.value)
+    for (const key of [...nextExpanded.keys()]) {
+      if (isPathAtOrUnder(key, event.removedPrefix)) nextExpanded.delete(key)
+    }
+    expanded.value = nextExpanded
+    if (highlightedPath.value && isPathAtOrUnder(highlightedPath.value, event.removedPrefix)) {
+      highlightedPath.value = null
+    }
+  }
+
   function scheduleAutoRescan() {
     if (autoRescanScheduled.value) return
     autoRescanScheduled.value = true
@@ -158,6 +200,14 @@ export const useScanStore = defineStore('scan', () => {
     } catch {
       // The browser preview does not expose Tauri events; snapshots remain usable.
     }
+    try {
+      const listener = (onScanPatched as unknown as ((cb: (event: ScanPatchedEvent) => void) => Promise<UnlistenFn>) | undefined)
+      if (typeof listener === 'function') {
+        patchedUnlisten = await listener(handlePatched)
+      }
+    } catch {
+      // The browser preview does not expose Tauri events; snapshots remain usable.
+    }
   }
 
   async function scan(requestedMode: ScanMode = 'auto') {
@@ -165,6 +215,7 @@ export const useScanStore = defineStore('scan', () => {
     hasScanned.value = true
     loading.value = true
     cancelling.value = false
+    scanStartedAt.value = Date.now()
     progress.value = null
     error.value = null
     invalidated.value = false
@@ -190,7 +241,8 @@ export const useScanStore = defineStore('scan', () => {
           try {
             const restarted = await ipc.restartElevated()
             if (restarted) {
-              try { await appWindow?.close() } catch { /* 提权实例会继续工作 */ }
+              // 已确认提权重启：直接销毁旧窗口，绕过关闭确认弹窗。
+              try { await appWindow?.destroy() } catch { /* 提权实例会继续工作 */ }
               return
             }
           } catch {
@@ -358,15 +410,17 @@ export const useScanStore = defineStore('scan', () => {
   onScopeDispose(() => {
     progressUnlisten?.()
     invalidatedUnlisten?.()
+    patchedUnlisten?.()
     progressUnlisten = undefined
     invalidatedUnlisten = undefined
+    patchedUnlisten = undefined
     pageRequests.clear()
   })
 
   return {
     roots, scanId, source, filteredRootCount, rootFileSummary, recommended,
     pages, expanded, expandedKeys, loadingPages, highlightedPath,
-    invalidated, loading, cancelling, progress, error, hasScanned,
+    invalidated, loading, cancelling, scanStartedAt, progress, error, hasScanned,
     initialize, clearSnapshot, scan, cancelScan, toggleNode,
     loadMore, reveal, listRecommended,
   }

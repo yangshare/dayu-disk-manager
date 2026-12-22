@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, ref } from 'vue'
+import { computed, nextTick, onUnmounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { useScanStore } from '../stores/scan'
 import { ipc } from '../ipc/invoke'
@@ -8,7 +8,7 @@ import {
   FolderSearch, RefreshCw, ArrowRight, HardDrive, ShieldCheck, Clock3, Square, ChevronDown,
   Link2, FolderOpen, Sparkles, AlertTriangle, Info, LoaderCircle,
 } from '@lucide/vue'
-import type { ScanItemStatus, TreeNode } from '../ipc/types'
+import type { CurrentPhase, ScanItemStatus, TreeNode } from '../ipc/types'
 
 // 树视图与 brief :5/:7 共同点：行 key 用 node path（绝不用数组 index）。
 interface NodeRow {
@@ -144,6 +144,74 @@ function cancelScan() {
   void store.cancelScan()
 }
 
+const phaseTitles: Record<CurrentPhase, string> = {
+  reading_mft: '正在读取 MFT 记录',
+  aggregating: '正在整理目录结构',
+  annotating: '正在分析目录',
+  walking_fs: '正在遍历文件系统',
+}
+
+function formatCount(value: number): string {
+  return value.toLocaleString('zh-CN')
+}
+
+const scanPhaseTitle = computed(() => {
+  const phase = store.progress?.currentPhase
+  return phase ? phaseTitles[phase] : '正在扫描磁盘'
+})
+
+const mftPercent = computed<number | null>(() => {
+  const progress = store.progress
+  if (!progress || progress.currentPhase !== 'reading_mft' || progress.estimatedRecordSlots <= 0) return null
+  const ratio = progress.scannedRecords / progress.estimatedRecordSlots
+  return Math.max(0, Math.min(100, Math.floor(ratio * 100)))
+})
+
+const loadingDetail = computed(() => {
+  const progress = store.progress
+  if (!progress) return '正在准备扫描…'
+  switch (progress.currentPhase) {
+    case 'reading_mft':
+      return progress.estimatedRecordSlots > 0
+        ? `已解析 ${formatCount(progress.scannedRecords)} / ${formatCount(progress.estimatedRecordSlots)} 条记录`
+        : `已解析 ${formatCount(progress.scannedRecords)} 条记录`
+    case 'aggregating':
+      return `已解析 ${formatCount(progress.scannedFiles)} 个文件，正在生成目录树`
+    case 'annotating':
+      return `已分析 ${formatCount(progress.scannedDirs)} 个目录 · ${formatCount(progress.scannedFiles)} 个文件`
+    case 'walking_fs':
+      return `已扫描 ${formatCount(progress.scannedDirs)} 个目录 · ${formatCount(progress.scannedFiles)} 个文件`
+  }
+})
+
+// 扫描期间每 0.5s 刷新一次已用时：即使后端处于没有进度事件的阶段
+// （目录树整理/标注/物化），界面也有持续变化的动效，不会像卡死。
+const now = ref(Date.now())
+let elapsedTimer: ReturnType<typeof setInterval> | undefined
+
+function stopElapsedTimer() {
+  if (elapsedTimer !== undefined) {
+    clearInterval(elapsedTimer)
+    elapsedTimer = undefined
+  }
+}
+
+watch(() => store.loading, (loading) => {
+  stopElapsedTimer()
+  if (!loading) return
+  now.value = Date.now()
+  elapsedTimer = setInterval(() => { now.value = Date.now() }, 500)
+}, { immediate: true })
+
+onUnmounted(stopElapsedTimer)
+
+const elapsedText = computed(() => {
+  const startedAt = store.scanStartedAt
+  const seconds = startedAt === null ? 0 : Math.max(0, Math.floor((now.value - startedAt) / 1000))
+  if (seconds < 60) return `${seconds} 秒`
+  return `${Math.floor(seconds / 60)} 分 ${seconds % 60} 秒`
+})
+
 function isHighlighted(path: string): boolean {
   return store.highlightedPath === path
 }
@@ -163,7 +231,9 @@ function encodeId(path: string): string {
       </div>
       <div class="header-actions">
         <button v-if="store.loading" class="button button-secondary" :disabled="store.cancelling" @click="cancelScan">
-          <Square :size="14" /> {{ store.cancelling ? '正在停止' : '停止扫描' }}
+          <LoaderCircle v-if="store.cancelling" :size="14" class="spinning" />
+          <Square v-else :size="14" />
+          {{ store.cancelling ? '正在停止' : '停止扫描' }}
         </button>
         <button v-else class="button button-primary" @click="resumeScan">
           <RefreshCw :size="16" /> {{ store.hasScanned ? '重新扫描' : '开始扫描' }}
@@ -244,23 +314,48 @@ function encodeId(path: string): string {
       </section>
 
       <section class="results-panel">
+        <div
+          v-if="store.loading"
+          class="scan-progress"
+          :class="{ determinate: mftPercent !== null }"
+          data-testid="scan-progress"
+          role="progressbar"
+          aria-label="扫描进度"
+          aria-valuemin="0"
+          aria-valuemax="100"
+          :aria-valuenow="mftPercent ?? undefined"
+        >
+          <div class="scan-progress-bar" :style="mftPercent !== null ? { width: `${mftPercent}%` } : undefined" />
+        </div>
+
         <div class="results-toolbar">
           <div class="result-count">
-            <HardDrive :size="17" />
-            <strong>
-              <template v-if="store.loading">已扫描 {{ store.progress?.scannedDirs ?? 0 }} 个目录</template>
-              <template v-else>{{ store.roots.length }} 个根目录</template>
-            </strong>
+            <template v-if="store.loading">
+              <LoaderCircle :size="17" class="spinning scan-spinner" />
+              <strong data-testid="scan-phase-title">{{ scanPhaseTitle }}</strong>
+            </template>
+            <template v-else>
+              <HardDrive :size="17" />
+              <strong>{{ store.roots.length }} 个根目录</strong>
+            </template>
             <span v-if="!store.loading && store.filteredRootCount > 0" class="muted" data-testid="filtered-roots">
               一级隐藏 {{ store.filteredRootCount }} 个目录
             </span>
           </div>
-          <span v-if="store.loading" class="loading-label">
-            <span class="loading-dot" /> {{ store.progress?.scannedFiles ?? 0 }} 个文件
+          <span v-if="store.loading" class="loading-label" data-testid="scan-detail">
+            <span class="loading-dot" />
+            <span>{{ loadingDetail }}</span>
+            <span class="loading-elapsed" data-testid="scan-elapsed">已用时 {{ elapsedText }}</span>
           </span>
         </div>
 
-        <div v-if="!store.loading && store.roots.length === 0" class="table-empty" data-testid="threshold-empty">
+        <div v-if="store.loading && store.roots.length === 0" class="scan-loading" data-testid="scan-loading">
+          <div class="scan-loading-icon"><LoaderCircle :size="28" class="spinning" /></div>
+          <strong>{{ scanPhaseTitle }}</strong>
+          <span>{{ loadingDetail }}</span>
+          <span class="scan-loading-elapsed">已用时 {{ elapsedText }}，请稍候</span>
+        </div>
+        <div v-else-if="!store.loading && store.roots.length === 0" class="table-empty" data-testid="threshold-empty">
           <HardDrive :size="24" />
           <strong>没有发现需要关注的目录</strong>
           <span>可以在设置中调低大目录阈值后再次扫描。</span>
@@ -361,6 +456,26 @@ function encodeId(path: string): string {
 @keyframes spin { to { transform: rotate(360deg); } }
 
 .header-actions { display: flex; gap: 8px; }
+
+.scan-progress { position: relative; height: 3px; overflow: hidden; background: #e7f2ff; }
+.scan-progress-bar { height: 100%; border-radius: 999px; background: linear-gradient(90deg, var(--accent), #6db5ff); transition: width .35s ease; }
+.scan-progress:not(.determinate) .scan-progress-bar {
+  position: absolute; top: 0; left: 0; width: 36%;
+  animation: scan-indeterminate 1.3s ease-in-out infinite;
+}
+@keyframes scan-indeterminate {
+  0% { transform: translateX(-110%); }
+  100% { transform: translateX(300%); }
+}
+.scan-spinner { color: var(--accent); }
+.loading-elapsed { color: var(--text-tertiary); font-variant-numeric: tabular-nums; }
+.scan-loading {
+  display: flex; flex-direction: column; align-items: center; gap: 8px;
+  padding: 64px 20px; color: var(--text-secondary); font-size: 12px; text-align: center;
+}
+.scan-loading-icon { display: grid; place-items: center; margin-bottom: 4px; color: var(--accent); }
+.scan-loading strong { color: var(--text-primary); font-size: 14px; }
+.scan-loading-elapsed { color: var(--text-tertiary); font-variant-numeric: tabular-nums; }
 
 .notice-info { display: inline-flex; align-items: center; gap: 7px; margin-bottom: 14px; color: #0c4a8b; background: #e7f2ff; border: 1px solid #c8dffc; }
 

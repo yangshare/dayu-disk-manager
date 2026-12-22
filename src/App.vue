@@ -1,20 +1,45 @@
 <script setup lang="ts">
-import { onMounted } from 'vue'
+import { onMounted, onUnmounted } from 'vue'
 import { RouterView, RouterLink } from 'vue-router'
 import { isTauri } from '@tauri-apps/api/core'
-import { getCurrentWindow } from '@tauri-apps/api/window'
+import { getCurrentWindow, type CloseRequestedEvent } from '@tauri-apps/api/window'
+import type { UnlistenFn } from '@tauri-apps/api/event'
 import {
   BarChart3, FolderKanban, Link2, History, Settings,
   Minus, Square, X, ShieldCheck, Sparkles,
 } from '@lucide/vue'
 import { ipc } from './ipc/invoke'
 import { useScanStore } from './stores/scan'
+import { useMigrateStore } from './stores/migrate'
 import { checkForUpdates } from './composables/useUpdater'
+import { confirmClose } from './composables/windowClose'
 
 const appWindow = isTauri() ? getCurrentWindow() : null
 const scanStore = useScanStore()
+const migrateStore = useMigrateStore()
+
+let unlistenClose: UnlistenFn | undefined
+let closePromptOpen = false
+
+async function handleCloseRequested(event: CloseRequestedEvent) {
+  event.preventDefault()
+  if (closePromptOpen) return
+  closePromptOpen = true
+  try {
+    const confirmed = await confirmClose(scanStore.loading, migrateStore.running)
+    if (confirmed) await appWindow?.destroy()
+  } catch {
+    // 关窗失败时保持窗口打开，避免静默丢失当前状态
+  } finally {
+    closePromptOpen = false
+  }
+}
 
 onMounted(async () => {
+  if (appWindow) {
+    try { unlistenClose = await appWindow.onCloseRequested(handleCloseRequested) }
+    catch { /* browser preview */ }
+  }
   await scanStore.initialize()
   try {
     if (await ipc.takeStartupScanIntent()) await scanStore.scan('mft')
@@ -23,6 +48,11 @@ onMounted(async () => {
   }
   // 启动静默检查更新；失败由 composable 内部吞掉，绝不阻塞主界面
   checkForUpdates(true).catch(() => {})
+})
+
+onUnmounted(() => {
+  unlistenClose?.()
+  unlistenClose = undefined
 })
 
 function isInteractiveTarget(target: EventTarget | null) {

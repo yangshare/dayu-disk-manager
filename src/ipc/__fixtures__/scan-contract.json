@@ -54,5 +54,14 @@
   "invalidatedEvents": [
     { "reason": "migrated", "autoRescan": true },
     { "reason": "restored", "autoRescan": false }
+  ],
+  "patchedEvents": [
+    {
+      "scanId": "fixture-scan",
+      "roots": [],
+      "updatedNodes": [],
+      "recommended": [],
+      "removedPrefix": "C:\\Users\\sample"
+    }
   ]
 }
