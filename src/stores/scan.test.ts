@@ -122,6 +122,23 @@ describe('scan 状态机', () => {
     expect(store.loading).toBe(false)
   })
 
+  it('扫描开始时记录开始时间，结束后仍保留', async () => {
+    let resolveScan: (value: ScanDriveResult) => void = () => {}
+    mocks.scanDrive.mockReturnValueOnce(new Promise<ScanDriveResult>((resolve) => { resolveScan = resolve }))
+    const store = useScanStore()
+
+    const pending = store.scan('mft')
+    expect(store.loading).toBe(true)
+    expect(typeof store.scanStartedAt).toBe('number')
+
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    resolveScan(complete('scan-2'))
+    await pending
+
+    expect(store.loading).toBe(false)
+    expect(typeof store.scanStartedAt).toBe('number')
+  })
+
   it('接受提权后调用 restartElevated，成功时不继续 filesystem', async () => {
     mocks.scanDrive.mockResolvedValueOnce({ kind: 'needs_elevation' }).mockResolvedValueOnce(complete('elevated'))
     const store = useScanStore()

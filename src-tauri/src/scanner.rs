@@ -393,6 +393,31 @@ pub fn annotate_graph_with_callbacks(
     target_size: &dyn Fn(&Path) -> u64,
     skipped_records: u64,
 ) -> RootFileSummary {
+    annotate_graph_with_progress(
+        graph,
+        cfg,
+        migrations,
+        junction_exists,
+        link_valid,
+        target_size,
+        skipped_records,
+        &mut |_| {},
+    )
+}
+
+/// 与 [`annotate_graph_with_callbacks`] 相同，额外在阶段 1 每处理 4096 个节点
+/// 回调 `progress(processed)`，阶段 1 结束时回调 `progress(total)`。
+#[allow(clippy::too_many_arguments)]
+pub fn annotate_graph_with_progress(
+    graph: &mut DirectoryGraph,
+    cfg: &Config,
+    migrations: &[Migration],
+    junction_exists: &dyn Fn(&Path) -> bool,
+    link_valid: &dyn Fn(&Path) -> bool,
+    target_size: &dyn Fn(&Path) -> u64,
+    skipped_records: u64,
+    progress: &mut dyn FnMut(u64),
+) -> RootFileSummary {
     let context = ScanContext::new(cfg);
 
     // 先从 children 建反向索引。后续状态/可见性传播均沿该索引上行，
@@ -435,6 +460,9 @@ pub fn annotate_graph_with_callbacks(
     let has_presets = !context.preset_by_path.is_empty();
     let has_migrations = !migration_index.is_empty();
     let need_normalize = has_presets || has_migrations;
+    const ANNOTATE_PROGRESS_INTERVAL: u64 = 4096;
+    let total_nodes = graph.nodes.len() as u64;
+    let mut processed_nodes: u64 = 0;
     for node in graph.nodes.values_mut() {
         node.matched_preset = None;
         node.category = None;
@@ -491,7 +519,13 @@ pub fn annotate_graph_with_callbacks(
         } else if node.is_junction {
             node.scan_status = Some(ScanItemStatus::ExistingLink);
         }
+
+        processed_nodes = processed_nodes.saturating_add(1);
+        if processed_nodes.is_multiple_of(ANNOTATE_PROGRESS_INTERVAL) {
+            progress(processed_nodes);
+        }
     }
+    progress(total_nodes);
 
     // 阶段 2：从精确迁移状态/确认 junction 向祖先传播。迁移状态优先于链接
     // 状态，精确状态最后保持不变。
@@ -1962,6 +1996,7 @@ fn coordinator_run(
     let mut entry_errors: u64 = 0;
     let mut completed: u64 = 0;
     let progress_interval: u64 = 4096;
+    let mut last_progress_at = std::time::Instant::now();
 
     loop {
         if cancel.load(Ordering::Relaxed) {
@@ -2069,7 +2104,10 @@ fn coordinator_run(
                 }
 
                 completed = completed.saturating_add(1);
-                if completed.is_multiple_of(progress_interval) {
+                if completed.is_multiple_of(progress_interval)
+                    || last_progress_at.elapsed() >= Duration::from_millis(250)
+                {
+                    last_progress_at = std::time::Instant::now();
                     on_progress(ScanProgressEvent {
                         scanned_records: 0,
                         scanned_dirs: completed,
@@ -2202,6 +2240,13 @@ impl RealScanEngine {
         );
 
         let enumerate_started = std::time::Instant::now();
+        on_progress(ScanProgressEvent {
+            scanned_records: 0,
+            scanned_dirs: 0,
+            scanned_files: 0,
+            estimated_record_slots: record_count,
+            current_phase: CurrentPhase::ReadingMft,
+        });
         let index = enumerate_mft(
             &reader,
             volume_data,
@@ -2248,14 +2293,14 @@ impl RealScanEngine {
 
         on_progress(ScanProgressEvent {
             scanned_records: index.scanned_records,
-            scanned_dirs: graph.nodes.len() as u64,
+            scanned_dirs: 0,
             scanned_files: index.scanned_files,
             estimated_record_slots: record_count,
             current_phase: CurrentPhase::Annotating,
         });
 
         let annotate_started = std::time::Instant::now();
-        let root_summary = annotate_graph_with_callbacks(
+        let root_summary = annotate_graph_with_progress(
             &mut graph,
             cfg,
             migrations,
@@ -2263,6 +2308,15 @@ impl RealScanEngine {
             &|source| junction::verify(source),
             &dir_size,
             index.skipped_records,
+            &mut |done| {
+                on_progress(ScanProgressEvent {
+                    scanned_records: index.scanned_records,
+                    scanned_dirs: done,
+                    scanned_files: index.scanned_files,
+                    estimated_record_slots: record_count,
+                    current_phase: CurrentPhase::Annotating,
+                });
+            },
         );
         log::info!(
             "mft_scan: 标注完成 {} ms",
@@ -2383,14 +2437,14 @@ impl RealScanEngine {
 
         on_progress(ScanProgressEvent {
             scanned_records: 0,
-            scanned_dirs: graph.nodes.len() as u64,
+            scanned_dirs: 0,
             scanned_files,
             estimated_record_slots: 0,
             current_phase: CurrentPhase::Annotating,
         });
 
         // 标注阶段只取副作用（preset/visible/excluded 等），丢弃其 RootFileSummary。
-        let _ = annotate_graph_with_callbacks(
+        let _ = annotate_graph_with_progress(
             &mut graph,
             cfg,
             migrations,
@@ -2398,6 +2452,15 @@ impl RealScanEngine {
             &|source| junction::verify(source),
             &dir_size,
             0,
+            &mut |done| {
+                on_progress(ScanProgressEvent {
+                    scanned_records: 0,
+                    scanned_dirs: done,
+                    scanned_files,
+                    estimated_record_slots: 0,
+                    current_phase: CurrentPhase::Annotating,
+                });
+            },
         );
 
         if cancel.load(Ordering::Relaxed) {
@@ -3665,6 +3728,29 @@ mod tests {
                 graph.nodes[&fileref(5, 1)].scan_status,
                 Some(ScanItemStatus::ContainsMigrated)
             );
+        }
+
+        #[test]
+        fn annotation_progress_is_monotonic_and_ends_at_total() {
+            let mut nodes = Vec::with_capacity(4097);
+            nodes.push(node(5, "C:\\", 0, 0, None, false));
+            for i in 0..4096u64 {
+                nodes.push(node(100 + i, &format!("C:\\dir{i}"), 1, 0, None, false));
+            }
+            let mut graph = make_graph(nodes, &[], 5);
+            let mut calls = Vec::new();
+            annotate_graph_with_progress(
+                &mut graph,
+                &config(0, Vec::new()),
+                &[],
+                &|_| false,
+                &|_| false,
+                &|_| 0,
+                0,
+                &mut |done| calls.push(done),
+            );
+
+            assert_eq!(calls, vec![4096, 4097]);
         }
     }
 

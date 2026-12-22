@@ -4,7 +4,7 @@ import { flushPromises, mount } from '@vue/test-utils'
 import ScanView from './ScanView.vue'
 import type {
   ChildPage, RevealLevel, ScanDriveResult, ScanInvalidatedEvent,
-  ScanSnapshot, TreeNode,
+  ScanProgressEvent, ScanSnapshot, TreeNode,
 } from '../ipc/types'
 
 const mocks = vi.hoisted(() => ({
@@ -118,6 +118,7 @@ function complete(
 }
 
 let invalidationHandler: ((event: ScanInvalidatedEvent) => void) | null = null
+let progressHandler: ((event: ScanProgressEvent) => void) | null = null
 
 beforeEach(async () => {
   const { createPinia, setActivePinia } = await import('pinia')
@@ -131,7 +132,10 @@ beforeEach(async () => {
   mocks.restartElevated.mockReset().mockResolvedValue(true)
   mocks.takeStartupScanIntent.mockReset().mockResolvedValue(false)
   mocks.cancelScan.mockReset().mockResolvedValue(true)
-  mocks.onScanProgress.mockReset().mockResolvedValue(vi.fn())
+  mocks.onScanProgress.mockReset().mockImplementation(async (handler: (event: ScanProgressEvent) => void) => {
+    progressHandler = handler
+    return vi.fn()
+  })
   mocks.onScanInvalidated.mockReset().mockImplementation(async (handler: (event: ScanInvalidatedEvent) => void) => {
     invalidationHandler = handler
     return vi.fn()
@@ -139,6 +143,7 @@ beforeEach(async () => {
   mocks.onScanPatched.mockReset().mockResolvedValue(vi.fn())
   mocks.push.mockReset()
   invalidationHandler = null
+  progressHandler = null
   vi.stubGlobal('confirm', vi.fn(() => true))
 })
 
@@ -452,5 +457,84 @@ describe('ScanView 缩进树表', () => {
 
     await startScan(wrapper)
     expect(wrapper.find(`[data-testid="open-${eid('C:\\locked')}"]`).exists()).toBe(true)
+  })
+
+  it('扫描进行中显示旋转图标、不定进度条、阶段标题与实时计数', async () => {
+    let resolveScan: (value: ScanDriveResult) => void = () => {}
+    mocks.scanDrive.mockReturnValueOnce(new Promise<ScanDriveResult>((resolve) => { resolveScan = resolve }))
+    const wrapper = mount(ScanView)
+
+    await startScan(wrapper)
+
+    expect(wrapper.find('[data-testid="scan-loading"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="scan-loading"] .spinning').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="scan-phase-title"]').text()).toBe('正在扫描磁盘')
+    expect(wrapper.get('[data-testid="scan-detail"]').text()).toContain('正在准备扫描')
+    expect(wrapper.get('[data-testid="scan-elapsed"]').text()).toContain('已用时')
+    const progress = wrapper.get('[data-testid="scan-progress"]')
+    expect(progress.classes()).not.toContain('determinate')
+
+    progressHandler!({
+      scannedRecords: 0,
+      scannedDirs: 12000,
+      scannedFiles: 45000,
+      estimatedRecordSlots: 0,
+      currentPhase: 'walking_fs',
+    })
+    await flushPromises()
+
+    expect(wrapper.get('[data-testid="scan-phase-title"]').text()).toBe('正在遍历文件系统')
+    const detail = wrapper.get('[data-testid="scan-detail"]')
+    expect(detail.text()).toContain('12,000')
+    expect(detail.text()).toContain('45,000')
+
+    resolveScan(complete('s1', 'mft', [node('C:\\Users')]))
+    await flushPromises()
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="scan-loading"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="scan-progress"]').exists()).toBe(false)
+  })
+
+  it('MFT 读取阶段按记录数显示确定进度条，标注阶段显示目录计数', async () => {
+    let resolveScan: (value: ScanDriveResult) => void = () => {}
+    mocks.scanDrive.mockReturnValueOnce(new Promise<ScanDriveResult>((resolve) => { resolveScan = resolve }))
+    const wrapper = mount(ScanView)
+
+    await startScan(wrapper)
+
+    progressHandler!({
+      scannedRecords: 500,
+      scannedDirs: 0,
+      scannedFiles: 0,
+      estimatedRecordSlots: 1000,
+      currentPhase: 'reading_mft',
+    })
+    await flushPromises()
+
+    expect(wrapper.get('[data-testid="scan-phase-title"]').text()).toBe('正在读取 MFT 记录')
+    expect(wrapper.get('[data-testid="scan-detail"]').text()).toContain('500 / 1,000')
+    const progress = wrapper.get('[data-testid="scan-progress"]')
+    expect(progress.classes()).toContain('determinate')
+    expect(progress.attributes('aria-valuenow')).toBe('50')
+    expect(progress.get('.scan-progress-bar').attributes('style')).toContain('width: 50%')
+
+    progressHandler!({
+      scannedRecords: 1000,
+      scannedDirs: 3200,
+      scannedFiles: 9000,
+      estimatedRecordSlots: 1000,
+      currentPhase: 'annotating',
+    })
+    await flushPromises()
+
+    expect(wrapper.get('[data-testid="scan-phase-title"]').text()).toBe('正在分析目录')
+    expect(wrapper.get('[data-testid="scan-detail"]').text()).toContain('3,200')
+    expect(wrapper.get('[data-testid="scan-detail"]').text()).toContain('9,000')
+    expect(wrapper.get('[data-testid="scan-progress"]').classes()).not.toContain('determinate')
+
+    resolveScan(complete('s1', 'mft', []))
+    await flushPromises()
+    await flushPromises()
   })
 })

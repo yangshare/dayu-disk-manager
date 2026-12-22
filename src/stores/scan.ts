@@ -67,6 +67,7 @@ export const useScanStore = defineStore('scan', () => {
   const invalidated = ref(false)
   const loading = ref(false)
   const cancelling = ref(false)
+  const scanStartedAt = ref<number | null>(null)
   const progress = ref<ScanProgressEvent | null>(null)
   const error = ref<string | null>(null)
   const hasScanned = ref(false)
@@ -214,6 +215,7 @@ export const useScanStore = defineStore('scan', () => {
     hasScanned.value = true
     loading.value = true
     cancelling.value = false
+    scanStartedAt.value = Date.now()
     progress.value = null
     error.value = null
     invalidated.value = false
@@ -417,7 +419,7 @@ export const useScanStore = defineStore('scan', () => {
   return {
     roots, scanId, source, filteredRootCount, rootFileSummary, recommended,
     pages, expanded, expandedKeys, loadingPages, highlightedPath,
-    invalidated, loading, cancelling, progress, error, hasScanned,
+    invalidated, loading, cancelling, scanStartedAt, progress, error, hasScanned,
     initialize, clearSnapshot, scan, cancelScan, toggleNode,
     loadMore, reveal, listRecommended,
   }
