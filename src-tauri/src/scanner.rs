@@ -15,7 +15,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::junction;
 #[cfg(windows)]
 use crate::mft::{enumerate_mft, MftFileReader};
-use crate::mft::{select_effective_names, FileRef, MftError, MftIndex};
+use crate::mft::{effective_names, FileRef, MftError, MftIndex, MftRecord};
 #[cfg(windows)]
 use crate::win32::{open_volume, read_volume_data, VolumeError};
 
@@ -199,12 +199,86 @@ pub(crate) fn normalize(p: &str) -> String {
     p.replace('/', "\\").trim_end_matches('\\').to_lowercase()
 }
 
+/// 与 [`normalize`] 等价，但把结果写入复用缓冲，避免逐节点分配。
+pub(crate) fn normalize_into(p: &str, out: &mut String) {
+    out.clear();
+    for ch in p.chars() {
+        out.push(if ch == '/' { '\\' } else { ch });
+    }
+    while out.ends_with('\\') {
+        out.pop();
+    }
+    if out.is_ascii() {
+        // ASCII 路径占绝大多数：原地小写化，避免 Unicode 大小写展开开销。
+        out.make_ascii_lowercase();
+    } else {
+        let lower = out.to_lowercase();
+        *out = lower;
+    }
+}
+
+/// 非加密快速哈希（FxHash 风格），用于内部图构建的 FileRef / 路径键。
+///
+/// 这些键来自本机卷内容、非攻击者可控，默认 SipHash 在百万级节点与边的
+/// 哈希查找上是可见开销。
+#[derive(Default)]
+pub struct FastHasher(u64);
+
+impl std::hash::Hasher for FastHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut chunks = bytes.chunks_exact(8);
+        for chunk in &mut chunks {
+            let mut buf = [0u8; 8];
+            buf.copy_from_slice(chunk);
+            self.write_u64(u64::from_le_bytes(buf));
+        }
+        let rest = chunks.remainder();
+        if !rest.is_empty() {
+            let mut buf = [0u8; 8];
+            buf[..rest.len()].copy_from_slice(rest);
+            self.write_u64(u64::from_le_bytes(buf));
+        }
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.write_u64(i as u64);
+    }
+    #[inline]
+    fn write_u16(&mut self, i: u16) {
+        self.write_u64(i as u64);
+    }
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.write_u64(i as u64);
+    }
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.write_u64(i as u64);
+    }
+}
+
+type FastBuildHasher = std::hash::BuildHasherDefault<FastHasher>;
+type FileRefMap<V> = HashMap<FileRef, V, FastBuildHasher>;
+type FileRefSet = HashSet<FileRef, FastBuildHasher>;
+type FastMap<K, V> = HashMap<K, V, FastBuildHasher>;
+
 fn represents_migrated_link(status: &MigrationStatus) -> bool {
     !matches!(status, MigrationStatus::TargetPendingDelete)
 }
 
 pub(crate) struct ScanContext {
-    preset_by_path: HashMap<String, usize>,
+    preset_by_path: FastMap<String, usize>,
     min_bytes: u64,
 }
 
@@ -212,7 +286,7 @@ impl ScanContext {
     pub(crate) fn new(cfg: &Config) -> Self {
         // Preset paths are static for the duration of a scan. Expand and normalize
         // them once instead of doing environment lookups for every visited directory.
-        let mut preset_by_path = HashMap::new();
+        let mut preset_by_path = FastMap::default();
         for (index, preset) in cfg.presets.iter().enumerate() {
             for path in &preset.match_paths {
                 preset_by_path
@@ -323,7 +397,7 @@ pub fn annotate_graph_with_callbacks(
 
     // 先从 children 建反向索引。后续状态/可见性传播均沿该索引上行，
     // 每条链都带 visited 与 nodes.len() 上界，损坏图也不会导致无限循环。
-    let mut parents: HashMap<FileRef, Vec<FileRef>> = HashMap::new();
+    let mut parents: FileRefMap<Vec<FileRef>> = FileRefMap::default();
     for (parent, children) in &graph.children {
         if !graph.nodes.contains_key(parent) {
             continue;
@@ -341,7 +415,7 @@ pub fn annotate_graph_with_callbacks(
     // 迁移路径预索引：与 preset_by_path 同理，一次性规范化所有 represented
     // migration 的 source，避免阶段 1 对每个节点 × 每条 migration 重复 normalize
     // （O(V×M) 堆分配）。同一 source 可有多条 migration，保留 Vec 以便按优先级择优。
-    let mut migration_index: HashMap<String, Vec<&Migration>> = HashMap::new();
+    let mut migration_index: FastMap<String, Vec<&Migration>> = FastMap::default();
     for migration in migrations {
         if !represents_migrated_link(&migration.status) {
             continue;
@@ -357,6 +431,10 @@ pub fn annotate_graph_with_callbacks(
     }
 
     // 阶段 1：预设与 junction 分类，并为每个节点选择精确迁移状态。
+    let mut normalized_path = String::new();
+    let has_presets = !context.preset_by_path.is_empty();
+    let has_migrations = !migration_index.is_empty();
+    let need_normalize = has_presets || has_migrations;
     for node in graph.nodes.values_mut() {
         node.matched_preset = None;
         node.category = None;
@@ -367,13 +445,15 @@ pub fn annotate_graph_with_callbacks(
         node.linked_target_size_bytes = None;
         node.visible = false;
 
-        let normalized_path = normalize(&node.path);
-        if !normalized_path.is_empty() {
-            if let Some(index) = context.preset_index(&normalized_path) {
-                if let Some(preset) = cfg.presets.get(index) {
-                    node.matched_preset = Some(preset.id.clone());
-                    node.category = Some(preset.category.clone());
-                    node.auto_migrate = preset.auto_migrate;
+        if need_normalize {
+            normalize_into(&node.path, &mut normalized_path);
+            if !normalized_path.is_empty() && has_presets {
+                if let Some(index) = context.preset_index(&normalized_path) {
+                    if let Some(preset) = cfg.presets.get(index) {
+                        node.matched_preset = Some(preset.id.clone());
+                        node.category = Some(preset.category.clone());
+                        node.auto_migrate = preset.auto_migrate;
+                    }
                 }
             }
         }
@@ -382,20 +462,24 @@ pub fn annotate_graph_with_callbacks(
             node.is_junction = junction_exists(Path::new(&node.path));
         }
 
-        let matching_migration = migration_index
-            .get(&normalized_path)
-            .and_then(|candidates| {
-                candidates
-                    .iter()
-                    .map(|&migration| {
-                        let status = migration_scan_status(
-                            migration,
-                            link_valid(Path::new(&migration.source)),
-                        );
-                        (migration, status)
-                    })
-                    .max_by_key(|(_, status)| scan_status_priority(status))
-            });
+        let matching_migration = if has_migrations {
+            migration_index
+                .get(&normalized_path)
+                .and_then(|candidates| {
+                    candidates
+                        .iter()
+                        .map(|&migration| {
+                            let status = migration_scan_status(
+                                migration,
+                                link_valid(Path::new(&migration.source)),
+                            );
+                            (migration, status)
+                        })
+                        .max_by_key(|(_, status)| scan_status_priority(status))
+                })
+        } else {
+            None
+        };
 
         if let Some((migration, status)) = matching_migration {
             node.migration_id = Some(migration.id.clone());
@@ -412,7 +496,7 @@ pub fn annotate_graph_with_callbacks(
     // 阶段 2：从精确迁移状态/确认 junction 向祖先传播。迁移状态优先于链接
     // 状态，精确状态最后保持不变。
     let node_refs: Vec<FileRef> = graph.nodes.keys().copied().collect();
-    let mut contains_migrated: HashSet<FileRef> = graph
+    let mut contains_migrated: FileRefSet = graph
         .nodes
         .iter()
         .filter_map(|(file_ref, node)| {
@@ -422,7 +506,7 @@ pub fn annotate_graph_with_callbacks(
                 .map(|_| *file_ref)
         })
         .collect();
-    let mut contains_link: HashSet<FileRef> = graph
+    let mut contains_link: FileRefSet = graph
         .nodes
         .iter()
         .filter_map(|(file_ref, node)| node.is_junction.then_some(*file_ref))
@@ -477,7 +561,7 @@ pub fn annotate_graph_with_callbacks(
 
     // 阶段 3：先计算强制可见节点，再沿父链补齐导航祖先。
     let min_bytes = context.min_bytes;
-    let forced_visible: HashSet<FileRef> = graph
+    let forced_visible: FileRefSet = graph
         .nodes
         .iter()
         .filter_map(|(file_ref, node)| {
@@ -562,6 +646,42 @@ pub(crate) fn is_path_excluded(normalized_path: &str, exclude: &[String]) -> boo
                 .strip_prefix(excluded)
                 .is_some_and(|rest| rest.starts_with('\\'))
     })
+}
+
+/// 不分配规范化缓冲的排除判定：`exclude` 为已 `normalize` 的路径。
+///
+/// 排除项全为 ASCII（默认配置与绝大多数场景）时，直接对原始路径做大小写不敏感
+/// 前缀比较（'/' 等同 '\\'）；含非 ASCII 字符时回退到 `normalize` +
+/// [`is_path_excluded`]，与旧语义一致。
+pub(crate) fn is_raw_path_excluded(raw_path: &str, exclude: &[String]) -> bool {
+    if exclude.is_empty() {
+        return false;
+    }
+    if !exclude.iter().all(|excluded| excluded.is_ascii()) {
+        return is_path_excluded(&normalize(raw_path), exclude);
+    }
+    let raw = raw_path.as_bytes();
+    for excluded in exclude {
+        let ex = excluded.as_bytes();
+        if raw.len() < ex.len() {
+            continue;
+        }
+        let mut matched = true;
+        for (i, &b) in raw[..ex.len()].iter().enumerate() {
+            let c = if b == b'/' { b'\\' } else { b };
+            if c.to_ascii_lowercase() != ex[i] {
+                matched = false;
+                break;
+            }
+        }
+        if !matched {
+            continue;
+        }
+        if raw.len() == ex.len() || raw[ex.len()] == b'\\' || raw[ex.len()] == b'/' {
+            return true;
+        }
+    }
+    false
 }
 
 /// 单条目录节点（含直接/聚合统计）。
@@ -649,9 +769,9 @@ pub struct GraphDiagnostics {
 /// `system_metadata_size_bytes` 是记录 0..15 除根 5 之外的 logical_size 汇总。
 #[derive(Debug, Clone)]
 pub struct DirectoryGraph {
-    pub nodes: HashMap<FileRef, DirectoryNode>,
+    pub nodes: FileRefMap<DirectoryNode>,
     pub root: FileRef,
-    pub children: HashMap<FileRef, Vec<FileRef>>,
+    pub children: FileRefMap<Vec<FileRef>>,
     pub system_metadata_size_bytes: u64,
     pub diagnostics: GraphDiagnostics,
     /// 被排除节点的 `subtree_size_bytes` 之和（仅计顶层 excluded 节点，避免重复）。
@@ -687,28 +807,28 @@ pub fn build_graph(
         .collect();
 
     let mut diagnostics = GraphDiagnostics::default();
-    let mut nodes: HashMap<FileRef, DirectoryNode> = HashMap::new();
-    let mut children: HashMap<FileRef, Vec<(FileRef, String)>> = HashMap::new();
-    let mut assigned_parent: HashMap<FileRef, FileRef> = HashMap::new();
+    let mut nodes: FileRefMap<DirectoryNode> =
+        FileRefMap::with_capacity_and_hasher(index.records.len() / 4, FastBuildHasher::default());
+    let mut children: FileRefMap<Vec<(FileRef, String)>> = FileRefMap::default();
+    let mut assigned_parent: FileRefMap<FileRef> = FileRefMap::default();
     let mut system_metadata_size_bytes: u64 = 0;
 
-    // ===== Phase 0：系统元文件 logical_size 汇总 =====
+    // 单遍遍历 records，同时完成系统元文件汇总、目录节点建立与文件/目录记录分桶；
+    // 后续 Phase 1b/2 只遍历各自需要的子集（避免反复扫描百万级 HashMap）。
+    let mut file_records: Vec<&MftRecord> = Vec::with_capacity(index.records.len() * 3 / 4);
+    let mut dir_records: Vec<&MftRecord> = Vec::with_capacity(index.records.len() / 4);
     for record in index.records.values() {
         let rn = record.id.record_no;
         if rn < 16 && rn != ROOT_RECORD_NO {
+            // 系统元记录：仅汇总 logical_size，不建目录节点、不挂到根。
             system_metadata_size_bytes =
                 system_metadata_size_bytes.saturating_add(record.logical_size);
-        }
-    }
-
-    // ===== Phase 1a：建所有目录节点（不连父子） =====
-    for record in index.records.values() {
-        let rn = record.id.record_no;
-        if rn < 16 && rn != ROOT_RECORD_NO {
-            // 系统元记录不建目录节点、不挂到根。
             continue;
         }
-        if record.is_dir && record.in_use {
+        if !record.in_use {
+            continue;
+        }
+        if record.is_dir {
             nodes.insert(
                 record.id,
                 DirectoryNode {
@@ -736,28 +856,23 @@ pub fn build_graph(
                     reachable_from_root: false,
                 },
             );
+            if rn != ROOT_RECORD_NO {
+                dir_records.push(record);
+            }
+        } else {
+            file_records.push(record);
         }
     }
 
     // ===== Phase 1b：把文件的 logical_size 聚合到父目录的 direct_file_* =====
-    for record in index.records.values() {
-        let rn = record.id.record_no;
-        if rn < 16 && rn != ROOT_RECORD_NO {
-            continue;
-        }
-        if record.is_dir || !record.in_use {
-            continue;
-        }
-        let effective_names = select_effective_names(&record.names);
-        for name in &effective_names {
+    for record in file_records {
+        for name in effective_names(&record.names) {
             let parent_ref = name.parent;
-            if nodes.contains_key(&parent_ref) {
-                if let Some(parent_node) = nodes.get_mut(&parent_ref) {
-                    parent_node.direct_file_size_bytes = parent_node
-                        .direct_file_size_bytes
-                        .saturating_add(record.logical_size);
-                    parent_node.direct_file_count = parent_node.direct_file_count.saturating_add(1);
-                }
+            if let Some(parent_node) = nodes.get_mut(&parent_ref) {
+                parent_node.direct_file_size_bytes = parent_node
+                    .direct_file_size_bytes
+                    .saturating_add(record.logical_size);
+                parent_node.direct_file_count = parent_node.direct_file_count.saturating_add(1);
             } else {
                 // 父不在 nodes：区分"记录不存在"与"sequence 不匹配"。
                 match index.records.get(&parent_ref.record_no) {
@@ -775,22 +890,10 @@ pub fn build_graph(
     }
 
     // ===== Phase 2：连父子边（第一个 parent 建主边，后续重复入口计数） =====
-    for record in index.records.values() {
-        let rn = record.id.record_no;
-        if rn < 16 && rn != ROOT_RECORD_NO {
-            continue;
-        }
-        if !record.is_dir || !record.in_use {
-            continue;
-        }
-        if rn == ROOT_RECORD_NO {
-            // 根 5 自引用不形成循环，不在此阶段处理。
-            continue;
-        }
-        let effective_names = select_effective_names(&record.names);
+    for record in dir_records {
         // F9: 单条目录 record 的自引用仅在 record 级首次计入一次。
         let mut self_ref_counted = false;
-        for name in &effective_names {
+        for name in effective_names(&record.names) {
             let parent_ref = name.parent;
 
             // 防御：非根目录的"自引用"（不应出现在合法 MFT 中）→ 当作循环。
@@ -864,10 +967,10 @@ pub fn build_graph(
         }
 
         // color: 0=白, 1=灰, 2=黑
-        let mut color: HashMap<FileRef, u8> = HashMap::new();
+        let mut color: FileRefMap<u8> = FileRefMap::default();
         let mut stack: Vec<(FileRef, bool)> = Vec::new();
         // F8: 同一循环节点被多条反向边命中时，仅在 record 级首次计入一次。
-        let mut cycle_set: HashSet<FileRef> = HashSet::new();
+        let mut cycle_set: FileRefSet = FileRefSet::default();
         color.insert(root_file_ref, 1);
         stack.push((root_file_ref, false));
 
@@ -879,6 +982,10 @@ pub fn build_graph(
             // 第一次访问：标灰、压栈（处理完再变黑）
             stack.push((node, true));
 
+            let (parent_path, parent_depth) = match nodes.get(&node) {
+                Some(parent_node) => (parent_node.path.clone(), parent_node.depth),
+                None => (String::new(), 0),
+            };
             if let Some(node_children) = children.get(&node) {
                 // 反向遍历以保持子节点顺序。
                 for (child_ref, child_name) in node_children.iter().rev() {
@@ -897,8 +1004,6 @@ pub fn build_graph(
                         _ => {} // 白
                     }
                     color.insert(*child_ref, 1);
-                    let parent_path = nodes.get(&node).map(|n| n.path.clone()).unwrap_or_default();
-                    let parent_depth = nodes.get(&node).map(|n| n.depth).unwrap_or(0);
                     // 父路径若以 '\\' 结尾（如根 "C:\\"），不要再补分隔符。
                     let mut new_path =
                         String::with_capacity(parent_path.len() + child_name.len() + 1);
@@ -920,7 +1025,8 @@ pub fn build_graph(
     }
 
     // 物化 children 索引：去掉名字，保留 FileRef。
-    let mut children_index: HashMap<FileRef, Vec<FileRef>> = HashMap::new();
+    let mut children_index: FileRefMap<Vec<FileRef>> =
+        FileRefMap::with_capacity_and_hasher(children.len(), FastBuildHasher::default());
     for (parent, kids) in &children {
         children_index.insert(*parent, kids.iter().map(|(r, _)| *r).collect());
     }
@@ -951,7 +1057,7 @@ pub fn build_graph(
     // F1: 从 nodes 中物理剔除 reachable_from_root == false 的节点（orphan /
     // cycle / 缺父）；excluded 节点因其 reachable_from_root 为 true 保留在 nodes 中。
     // F4: root_missing 时由于没有可达锚点，全部节点都是 unreachable，清空 nodes。
-    let unreachable_set: HashSet<FileRef> = graph
+    let unreachable_set: FileRefSet = graph
         .nodes
         .iter()
         .filter(|(_, n)| !n.reachable_from_root)
@@ -979,19 +1085,20 @@ pub fn build_graph(
 /// filesystem 路径在 coordinator 构好 nodes/children/root 后调用本函数，即可得到与
 /// MFT 路径一致的 `subtree_*`、`excluded`、`excluded_subtree_size_bytes` 语义。
 pub fn aggregate_and_exclude(graph: &mut DirectoryGraph, normalized_excluded: &[String]) {
-    // Phase 4：排除子树标记。
-    for node in graph.nodes.values_mut() {
-        if node.path.is_empty() {
-            continue;
-        }
-        let normalized = normalize(&node.path);
-        if is_path_excluded(&normalized, normalized_excluded) {
-            node.excluded = true;
+    // Phase 4：排除子树标记（无排除规则时跳过；有规则时用零分配前缀比较）。
+    if !normalized_excluded.is_empty() {
+        for node in graph.nodes.values_mut() {
+            if node.path.is_empty() {
+                continue;
+            }
+            if is_raw_path_excluded(&node.path, normalized_excluded) {
+                node.excluded = true;
+            }
         }
     }
 
     // 由 children 建反向父索引，用于计算顶层 excluded 子树。
-    let mut parent_of: HashMap<FileRef, FileRef> = HashMap::new();
+    let mut parent_of: FileRefMap<FileRef> = FileRefMap::default();
     for (parent, kids) in &graph.children {
         for kid in kids {
             parent_of.insert(*kid, *parent);
@@ -1002,7 +1109,7 @@ pub fn aggregate_and_exclude(graph: &mut DirectoryGraph, normalized_excluded: &[
     let mut post_order: Vec<FileRef> = Vec::new();
     if graph.nodes.contains_key(&graph.root) {
         let mut stack: Vec<(FileRef, bool)> = vec![(graph.root, false)];
-        let mut visited: HashSet<FileRef> = HashSet::new();
+        let mut visited: FileRefSet = FileRefSet::default();
         visited.insert(graph.root);
         while let Some((node, processing)) = stack.pop() {
             if processing {
@@ -1020,67 +1127,48 @@ pub fn aggregate_and_exclude(graph: &mut DirectoryGraph, normalized_excluded: &[
         }
     }
 
-    let mut aggregate: HashMap<FileRef, (u64, u64, u64)> = HashMap::new();
-    let mut excluded_subtree_size_bytes: u64 = 0;
-
+    // 后序序列保证子节点先于父节点处理：直接读写节点上的 subtree_*，
+    // 省去独立 aggregate HashMap 的每节点 3 次哈希操作。
     for node_ref in &post_order {
-        let node = graph
-            .nodes
-            .get(node_ref)
-            .expect("post_order 仅含已入 nodes 的节点");
-        let mut size = node.direct_file_size_bytes;
-        let mut file_count = node.direct_file_count;
+        let (direct_size, direct_files, excluded) = match graph.nodes.get(node_ref) {
+            Some(node) => (
+                node.direct_file_size_bytes,
+                node.direct_file_count,
+                node.excluded,
+            ),
+            None => continue,
+        };
+        let mut size = direct_size;
+        let mut file_count = direct_files;
         let mut dir_count: u64 = 1; // 包含自身
 
-        if !node.excluded {
-            // 非 excluded 节点：聚合非 excluded 子的 subtree。
-            if let Some(kids) = graph.children.get(node_ref) {
-                for kid in kids {
-                    if let Some(kid_node) = graph.nodes.get(kid) {
-                        if kid_node.excluded {
-                            continue;
-                        }
-                        if let Some(&(ks, kfc, kdc)) = aggregate.get(kid) {
-                            size = size.saturating_add(ks);
-                            file_count = file_count.saturating_add(kfc);
-                            dir_count = dir_count.saturating_add(kdc);
-                        }
-                    }
+        if let Some(kids) = graph.children.get(node_ref) {
+            for kid in kids {
+                let Some(kid_node) = graph.nodes.get(kid) else {
+                    continue;
+                };
+                // 非 excluded 节点跳过 excluded 子；excluded 节点聚合全部子节点
+                // （含 excluded 子），用于 excluded_subtree_size_bytes。
+                if !excluded && kid_node.excluded {
+                    continue;
                 }
-            }
-        } else {
-            // excluded 节点聚合全部子节点（含 excluded 子），用于 excluded_subtree_size_bytes。
-            if let Some(kids) = graph.children.get(node_ref) {
-                for kid in kids {
-                    if let Some(&(ks, kfc, kdc)) = aggregate.get(kid) {
-                        size = size.saturating_add(ks);
-                        file_count = file_count.saturating_add(kfc);
-                        dir_count = dir_count.saturating_add(kdc);
-                    }
-                }
+                size = size.saturating_add(kid_node.subtree_size_bytes);
+                file_count = file_count.saturating_add(kid_node.subtree_file_count);
+                dir_count = dir_count.saturating_add(kid_node.subtree_dir_count);
             }
         }
 
-        aggregate.insert(*node_ref, (size, file_count, dir_count));
-    }
-
-    // 写回 subtree_* 字段。
-    for (node_ref, (size, file_count, dir_count)) in &aggregate {
         if let Some(node) = graph.nodes.get_mut(node_ref) {
-            node.subtree_size_bytes = *size;
-            node.subtree_file_count = *file_count;
-            node.subtree_dir_count = *dir_count;
+            node.subtree_size_bytes = size;
+            node.subtree_file_count = file_count;
+            node.subtree_dir_count = dir_count;
         }
     }
 
     // excluded_subtree_size_bytes 只累加顶层 excluded 节点。
-    for (node_ref, (size, _, _)) in &aggregate {
-        let node_is_excluded = graph
-            .nodes
-            .get(node_ref)
-            .map(|n| n.excluded)
-            .unwrap_or(false);
-        if !node_is_excluded {
+    let mut excluded_subtree_size_bytes: u64 = 0;
+    for (node_ref, node) in &graph.nodes {
+        if !node.excluded {
             continue;
         }
         let is_top = match parent_of.get(node_ref) {
@@ -1088,7 +1176,8 @@ pub fn aggregate_and_exclude(graph: &mut DirectoryGraph, normalized_excluded: &[
             Some(p) => graph.nodes.get(p).map(|n| !n.excluded).unwrap_or(true),
         };
         if is_top {
-            excluded_subtree_size_bytes = excluded_subtree_size_bytes.saturating_add(*size);
+            excluded_subtree_size_bytes =
+                excluded_subtree_size_bytes.saturating_add(node.subtree_size_bytes);
         }
     }
 
@@ -1277,7 +1366,7 @@ pub fn materialize(
     scan_id: String,
 ) -> TreeStore {
     // 第 1 步：FileRef -> 规范化 path 映射（仅 visible 节点）
-    let mut ref_to_path: HashMap<FileRef, String> = HashMap::new();
+    let mut ref_to_path: FileRefMap<String> = FileRefMap::default();
     for (fr, node) in &graph.nodes {
         if node.visible {
             ref_to_path.insert(*fr, normalize(&node.path));
@@ -1297,7 +1386,10 @@ pub fn materialize(
             if !pn.visible {
                 continue;
             }
-            normalize(&pn.path)
+            ref_to_path
+                .get(parent_fr)
+                .cloned()
+                .unwrap_or_else(|| normalize(&pn.path))
         } else {
             continue;
         };
@@ -1306,7 +1398,10 @@ pub fn materialize(
         for child_fr in child_frs {
             if let Some(child_node) = graph.nodes.get(child_fr) {
                 if child_node.visible {
-                    let child_norm = normalize(&child_node.path);
+                    let child_norm = ref_to_path
+                        .get(child_fr)
+                        .cloned()
+                        .unwrap_or_else(|| normalize(&child_node.path));
                     visible_children.push((child_node.subtree_size_bytes, child_norm.clone()));
                     parent.insert(child_norm, parent_norm.clone());
                 }
@@ -1328,8 +1423,10 @@ pub fn materialize(
             .get(fr)
             .cloned()
             .unwrap_or_else(|| normalize(&node.path));
-        let child_list = children.get(&norm_path).cloned().unwrap_or_default();
-        let child_count = child_list.len() as u32;
+        let child_count = children
+            .get(&norm_path)
+            .map(|kids| kids.len() as u32)
+            .unwrap_or(0);
         let filtered_child_count = graph
             .children
             .get(fr)
@@ -1702,12 +1799,12 @@ fn coordinator_run(
     drop(obs_tx);
 
     let mut graph = DirectoryGraph {
-        nodes: HashMap::new(),
+        nodes: FileRefMap::default(),
         root: FileRef {
             record_no: stable_hash_path(&root_norm),
             sequence: 1,
         },
-        children: HashMap::new(),
+        children: FileRefMap::default(),
         system_metadata_size_bytes: 0,
         diagnostics: GraphDiagnostics::default(),
         excluded_subtree_size_bytes: 0,
@@ -1945,13 +2042,20 @@ impl RealScanEngine {
         on_progress: Arc<dyn Fn(ScanProgressEvent) + Send + Sync>,
     ) -> Result<ScanOutcome, ScanDriveError> {
         log::info!("mft_scan 开始: drive={root_drive}:");
+        let scan_started = std::time::Instant::now();
         let vol = open_volume(root_drive).map_err(map_volume_error)?;
         let volume_data = read_volume_data(&vol).map_err(map_volume_error)?;
         let reader = MftFileReader::open(&vol, volume_data).map_err(map_mft_error)?;
         let record_count =
             volume_data.mft_valid_data_length / volume_data.bytes_per_file_record_segment as u64;
-        log::debug!("mft_scan: 卷已打开，record_count={record_count}");
+        log::info!(
+            "mft_scan: $MFT 读入完成 {} ms loaded={} / valid={} record_count={record_count}",
+            scan_started.elapsed().as_millis(),
+            reader.loaded_bytes(),
+            volume_data.mft_valid_data_length
+        );
 
+        let enumerate_started = std::time::Instant::now();
         let index = enumerate_mft(
             &reader,
             volume_data,
@@ -1968,7 +2072,8 @@ impl RealScanEngine {
         )
         .map_err(map_mft_error)?;
         log::info!(
-            "mft_scan: 枚举完成 records={} files={} skipped={}",
+            "mft_scan: 枚举完成 {} ms records={} files={} skipped={}",
+            enumerate_started.elapsed().as_millis(),
             index.scanned_records,
             index.scanned_files,
             index.skipped_records
@@ -1982,8 +2087,13 @@ impl RealScanEngine {
             current_phase: CurrentPhase::Aggregating,
         });
 
+        let graph_started = std::time::Instant::now();
         let mut graph = build_graph(&index, excluded_paths, root_drive);
-        log::debug!("mft_scan: 图构建完成 nodes={}", graph.nodes.len());
+        log::info!(
+            "mft_scan: 图构建完成 {} ms nodes={}",
+            graph_started.elapsed().as_millis(),
+            graph.nodes.len()
+        );
 
         if cancel.load(Ordering::Relaxed) {
             log::info!("mft_scan: 用户取消（图构建后）");
@@ -1998,6 +2108,7 @@ impl RealScanEngine {
             current_phase: CurrentPhase::Annotating,
         });
 
+        let annotate_started = std::time::Instant::now();
         let root_summary = annotate_graph_with_callbacks(
             &mut graph,
             cfg,
@@ -2007,7 +2118,10 @@ impl RealScanEngine {
             &dir_size,
             index.skipped_records,
         );
-        log::debug!("mft_scan: 标注完成");
+        log::info!(
+            "mft_scan: 标注完成 {} ms",
+            annotate_started.elapsed().as_millis()
+        );
 
         if cancel.load(Ordering::Relaxed) {
             log::info!("mft_scan: 用户取消（标注后）");
@@ -2015,8 +2129,12 @@ impl RealScanEngine {
         }
 
         let scan_id = generate_scan_id();
-        log::info!("mft_scan: 物化 scan_id={scan_id}");
+        let materialize_started = std::time::Instant::now();
         let store = materialize(&graph, root_summary, ScanSource::Mft, scan_id.clone());
+        log::info!(
+            "mft_scan: 物化完成 {} ms scan_id={scan_id}",
+            materialize_started.elapsed().as_millis()
+        );
 
         let diagnostics = ScanDiagnostics {
             scanned_records: index.scanned_records,
@@ -2028,7 +2146,9 @@ impl RealScanEngine {
             unresolved_extensions: index.unresolved_extensions,
         };
 
-        log::info!("mft_scan 完成 scan_id={scan_id} orphan={} hardlink={} unresolved_ext={}",
+        log::info!(
+            "mft_scan 完成 总计 {} ms scan_id={scan_id} orphan={} hardlink={} unresolved_ext={}",
+            scan_started.elapsed().as_millis(),
             diagnostics.orphan_entries,
             diagnostics.hard_link_entries,
             diagnostics.unresolved_extensions
@@ -3039,13 +3159,27 @@ mod tests {
             // 不匹配
             assert!(!is_path_excluded("c:\\program files", &exclude));
         }
+
+        #[test]
+        fn is_raw_path_excluded_matches_normalized_semantics() {
+            let exclude = vec!["c:\\users\\alice".to_string(), "c:\\windows".to_string()];
+            assert!(is_raw_path_excluded(r"C:\Users\Alice", &exclude));
+            assert!(is_raw_path_excluded(r"C:/Users/Alice/docs", &exclude));
+            assert!(is_raw_path_excluded(r"C:\Users\Alice\", &exclude));
+            assert!(is_raw_path_excluded(r"C:\Windows\System32", &exclude));
+            assert!(!is_raw_path_excluded(r"C:\Users\Alice-backup", &exclude));
+            assert!(!is_raw_path_excluded(r"C:\Program Files", &exclude));
+            // 非 ASCII 排除项回退到 normalize 语义。
+            let uni = vec!["c:\\用户".to_string()];
+            assert!(is_raw_path_excluded(r"C:\用户\docs", &uni));
+            assert!(!is_raw_path_excluded(r"C:\用户2", &uni));
+        }
     }
 
     // ===== T5：树状态标注、可见性与根汇总测试 =====
     mod annotation {
         use super::*;
         use crate::models::{PresetCategory, ScanConfig};
-        use std::collections::HashMap;
 
         pub(super) fn fileref(record_no: u64, sequence: u16) -> FileRef {
             FileRef {
@@ -3093,11 +3227,11 @@ mod tests {
             edges: &[(u64, u64)],
             root_record_no: u64,
         ) -> DirectoryGraph {
-            let mut node_map = HashMap::new();
+            let mut node_map = FileRefMap::default();
             for node in nodes {
                 node_map.insert(node.file_ref, node);
             }
-            let mut children: HashMap<FileRef, Vec<FileRef>> = HashMap::new();
+            let mut children: FileRefMap<Vec<FileRef>> = FileRefMap::default();
             for &(parent, child) in edges {
                 children
                     .entry(fileref(parent, 1))
@@ -3492,7 +3626,6 @@ mod tests {
     mod materialize_tests {
         use super::*;
         use crate::models::{RootFileSummary, ScanSource};
-        use std::collections::HashMap;
 
         fn fr(no: u64) -> FileRef {
             FileRef {
@@ -3530,11 +3663,11 @@ mod tests {
         }
 
         fn graph(nodes: Vec<DirectoryNode>, edges: &[(u64, u64)]) -> DirectoryGraph {
-            let mut nm = HashMap::new();
+            let mut nm = FileRefMap::default();
             for n in nodes {
                 nm.insert(n.file_ref, n);
             }
-            let mut children: HashMap<FileRef, Vec<FileRef>> = HashMap::new();
+            let mut children: FileRefMap<Vec<FileRef>> = FileRefMap::default();
             for &(p, c) in edges {
                 children.entry(fr(p)).or_default().push(fr(c));
             }
