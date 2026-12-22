@@ -9,6 +9,7 @@
 promo/
 ├─ out/
 │  ├─ dayu-disk-manager-promo.mp4   # 成片
+│  ├─ promo-preview.gif             # README 顶部自动播放的无声高光预览（29.7s / 720p / 12fps）
 │  └─ poster.png                    # 封面帧（01:14 定格）
 ├─ src/
 │  ├─ stage.html / stage.js         # 确定性时间轴舞台（window.__seek(t) 逐帧驱动）
@@ -21,6 +22,7 @@ promo/
 │  ├─ capture_stages.py             # 逐阶段定格截取迁移进度（复制…清理）
 │  ├─ make_thumbs.py                # 生成治理卡片缩略图
 │  ├─ make_music.py                 # 合成配乐+音效，与配音混音（ducking/断电静音）
+│  ├─ make_preview_gif.py           # 从成片截取高光片段生成 README 预览 GIF
 │  └─ render_frames.py              # Playwright 逐帧截图 → ffmpeg 编码 → 混流成片
 ├─ script.md                        # 分镜脚本、旁白、时间轴、音效点
 └─ README.md
@@ -43,6 +45,9 @@ python promo/tools/make_music.py      # 输出 %TEMP%\dayu-promo\audio\mix.wav �
 # 3) 启动静态服务并逐帧渲染成片
 python -m http.server 8765 --bind 127.0.0.1 --directory promo/src
 python promo/tools/render_frames.py   # 2364 帧 → out/dayu-disk-manager-promo.mp4
+
+# 4) 生成 README 内嵌预览动图（GitHub README 不能直接内嵌仓库 MP4，用无声高光 GIF 自动播放）
+python promo/tools/make_preview_gif.py  # → out/promo-preview.gif（720px / 12fps / 约 5 MB）
 ```
 
 `render_frames.py` 支持 `--start/--end` 渲染片段、`--no-audio` 只出视频、`--crf` 调质量。
