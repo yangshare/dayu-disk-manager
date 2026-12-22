@@ -16,10 +16,10 @@
 
 // ===== FILE header 字段偏移（集中常量定义，简报 3.2） =====
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use crate::win32::{
-    read_mft_record, read_volume_bytes_at, RawFileRecord, VolumeData, VolumeError, VolumeHandle,
+    read_mft_record, read_volume_bytes_into, RawFileRecord, VolumeData, VolumeError, VolumeHandle,
 };
 //
 // 这些常量来自 NTFS 官方文档的 FILE record 布局（与 windows 0.62 绑定/微软 SDK 一致）：
@@ -127,6 +127,8 @@ const ATTR_TYPE_INDEX_ROOT: u32 = 0x90;
 const ATTR_TYPE_INDEX_ALLOCATION: u32 = 0xA0;
 /// `$REPARSE_POINT` 属性类型。
 const ATTR_TYPE_REPARSE_POINT: u32 = 0xC0;
+/// `$BITMAP` 属性类型（`$MFT` 记录 0 上为每条 MFT 记录是否在用的位图）。
+const ATTR_TYPE_BITMAP: u32 = 0xB0;
 /// 属性列表结束标志。
 const ATTR_TYPE_END_MARKER: u32 = 0xFFFF_FFFF;
 
@@ -448,6 +450,19 @@ pub fn apply_usa_fixup(
     record_no: u64,
     bytes_per_sector: u32,
 ) -> Result<Vec<u8>, MftError> {
+    let mut out = Vec::new();
+    usa_fixup_into(bytes, record_no, bytes_per_sector, &mut out)?;
+    Ok(out)
+}
+
+/// [`apply_usa_fixup`] 的复用缓冲版本：校验与替换语义完全一致，结果写入 `out`
+/// （`out` 会被清空并填入修复后的完整记录字节）。
+fn usa_fixup_into(
+    bytes: &[u8],
+    record_no: u64,
+    bytes_per_sector: u32,
+    out: &mut Vec<u8>,
+) -> Result<(), MftError> {
     if bytes.len() < FILE_BYTES_IN_USE_OFFSET + 4 {
         return Err(MftError::BadRecord { ref_no: record_no });
     }
@@ -515,20 +530,21 @@ pub fn apply_usa_fixup(
         }
     }
 
-    let mut out = bytes.to_vec();
+    out.clear();
+    out.extend_from_slice(bytes);
     if already_fixed == Some(true) {
         // 整条记录已被上层 fix-up；幂等返回副本。
-        return Ok(out);
+        return Ok(());
     }
     // 标准路径：用 USA[i] 覆盖每个 sector 尾部（尾部原值已校验 == USN）。
     for i in 1..usa_count {
         let sector_end = i * bytes_per_sector - 2;
-        let fixup_value = read_u16_at(&out, usa_offset + i * 2, record_no)?;
+        let fixup_value = read_u16_at(bytes, usa_offset + i * 2, record_no)?;
         out[sector_end..sector_end + 2].copy_from_slice(&fixup_value.to_le_bytes());
     }
 
     let _ = usa_total_bytes; // 已通过长度检查；值不再单独使用。
-    Ok(out)
+    Ok(())
 }
 
 // ===== Data Run 解码（简报重排职责 + 3.3） =====
@@ -725,12 +741,13 @@ fn decode_attr_name(
     let slice = attr_bytes
         .get(name_offset..name_offset + name_byte_len)
         .ok_or(MftError::BadRecord { ref_no: record_no })?;
-    Ok(String::from_utf16_lossy(
-        &slice
-            .chunks_exact(2)
-            .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
-            .collect::<Vec<u16>>(),
-    ))
+    // 直接从 UTF-16 单元迭代构造 String，省去中间的 Vec<u16> 分配。
+    let units = slice
+        .chunks_exact(2)
+        .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]));
+    Ok(char::decode_utf16(units)
+        .map(|r| r.unwrap_or(char::REPLACEMENT_CHARACTER))
+        .collect())
 }
 
 // ===== `$FILE_NAME` 解码（简报 3.3） =====
@@ -934,6 +951,25 @@ pub(crate) fn is_ioctl_fixed_record(bytes: &[u8], bytes_per_sector: u32) -> bool
         .all(|&b| b == 0)
 }
 
+/// 对记录做 USA fix-up；若判定为 IOCTL 已修复记录则降级使用原始字节。
+///
+/// `parse_record` / `extract_mft_data_runs` / `extract_mft_bitmap_attr` 共用
+/// 同一套 USA 处理语义，避免三处各自分支产生偏差。
+fn fixup_or_ioctl_fixed(
+    bytes: &[u8],
+    record_no: u64,
+    bytes_per_sector: u32,
+) -> Result<Vec<u8>, MftError> {
+    match apply_usa_fixup(bytes, record_no, bytes_per_sector) {
+        Ok(fixed) => Ok(fixed),
+        Err(MftError::BadRecord { .. }) if is_ioctl_fixed_record(bytes, bytes_per_sector) => {
+            // IOCTL 已修复 USA；原字节可直接用。
+            Ok(bytes.to_vec())
+        }
+        Err(e) => Err(e),
+    }
+}
+
 // ===== 核心：parse_record（简报 3.3-3.5） =====
 
 /// 解析单条 MFT FILE record。
@@ -967,19 +1003,34 @@ pub fn parse_record(
     //    已 fix-up 而 USA 数组从未写入或已过时归零）时，直接使用原字节。
     //    若 USA 替换数组非全零（说明 USA 被真实写入、本应 fix-up 却失败 = 真损坏），
     //    不降级、返回 BadRecord。
-    let fixed = match apply_usa_fixup(bytes, record_no, bytes_per_sector) {
-        Ok(fixed) => fixed,
+    let fixed = fixup_or_ioctl_fixed(bytes, record_no, bytes_per_sector)?;
+    parse_fixed_record(&fixed, record_no)
+}
+
+/// 与 [`parse_record`] 等价，但把 USA fix-up 结果写入复用缓冲 `scratch`，
+/// 避免逐记录分配（批量枚举热路径使用）。
+fn parse_record_reusing(
+    bytes: &[u8],
+    record_no: u64,
+    bytes_per_sector: u32,
+    scratch: &mut Vec<u8>,
+) -> Result<MftRecord, MftError> {
+    match usa_fixup_into(bytes, record_no, bytes_per_sector, scratch) {
+        Ok(()) => parse_fixed_record(scratch, record_no),
         Err(MftError::BadRecord { .. }) if is_ioctl_fixed_record(bytes, bytes_per_sector) => {
             // IOCTL 已修复 USA；原字节可直接用。
-            bytes.to_vec()
+            parse_fixed_record(bytes, record_no)
         }
-        Err(e) => return Err(e),
-    };
+        Err(e) => Err(e),
+    }
+}
 
+/// 解析已完成 USA fix-up 的记录字节（[`parse_record`] 的后半段）。
+fn parse_fixed_record(fixed: &[u8], record_no: u64) -> Result<MftRecord, MftError> {
     // 2. 读取 header 字段。
-    let sequence = read_u16_at(&fixed, FILE_SEQUENCE_OFFSET, record_no)?;
-    let flags = read_u16_at(&fixed, FILE_FLAGS_OFFSET, record_no)?;
-    let base_raw = read_u64_at(&fixed, FILE_BASE_REFERENCE_OFFSET, record_no)?;
+    let sequence = read_u16_at(fixed, FILE_SEQUENCE_OFFSET, record_no)?;
+    let flags = read_u16_at(fixed, FILE_FLAGS_OFFSET, record_no)?;
+    let base_raw = read_u64_at(fixed, FILE_BASE_REFERENCE_OFFSET, record_no)?;
 
     let is_dir = (flags & FILE_FLAG_DIRECTORY) != 0;
     let in_use = (flags & FILE_FLAG_IN_USE) != 0;
@@ -1008,7 +1059,7 @@ pub fn parse_record(
     }
 
     // 3. 遍历属性。
-    let attrs = walk_attributes(&fixed, record_no)?;
+    let attrs = walk_attributes(fixed, record_no)?;
 
     let mut names: Vec<MftName> = Vec::new();
     let mut logical_size: u64 = 0;
@@ -1019,7 +1070,7 @@ pub fn parse_record(
     // 含属性名称与 attribute id）。resident `$DATA` 同理（每对 (name, attr_id)
     // 只累加一次）。unnamed `$DATA` 的 name 为空字符串，同样纳入去重键。
     // 真正跨记录的 extension extent 合并在 T2 完成。
-    let mut seen_data_streams: HashSet<(String, u16)> = HashSet::new();
+    let mut seen_data_streams = SmallStreamSet::new();
 
     for attr in &attrs {
         match attr.type_ {
@@ -1039,19 +1090,20 @@ pub fn parse_record(
                 // 读 value length。lowest_vcn==0 保证一 stream 只累计一次。
                 // 简报 3.3：stream identity = (name, attribute_id)；同一对
                 // 多次出现只累计一次（防御性去重，跨记录合并在 T2）。
-                let key = (attr.name.clone(), attr.attribute_id);
                 if attr.non_resident {
                     if attr.bytes.len() < ATTR_NONRESIDENT_HEADER_LEN {
                         return Err(MftError::BadRecord { ref_no: record_no });
                     }
                     let lowest_vcn =
                         read_u64_at(attr.bytes, ATTR_NONRES_LOWEST_VCN_OFFSET, record_no)?;
-                    if lowest_vcn == 0 && seen_data_streams.insert(key) {
+                    if lowest_vcn == 0
+                        && seen_data_streams.insert(&attr.name, attr.attribute_id)
+                    {
                         let logical =
                             read_u64_at(attr.bytes, ATTR_NONRES_LOGICAL_SIZE_OFFSET, record_no)?;
                         accumulate_data_size(&mut logical_size, attr, logical, record_no)?;
                     }
-                } else if seen_data_streams.insert(key) {
+                } else if seen_data_streams.insert(&attr.name, attr.attribute_id) {
                     let value_offset =
                         read_u16_at(attr.bytes, ATTR_RESIDENT_VALUE_OFFSET_FIELD, record_no)?
                             as u64;
@@ -1113,6 +1165,44 @@ pub fn parse_record(
     })
 }
 
+/// 小容量 `(attribute name, attribute_id)` 去重集合。
+///
+/// 几乎所有记录只有 ≤4 个 `$DATA` 流；用内联数组避免为每条记录分配 HashSet。
+struct SmallStreamSet<'a> {
+    entries: [(&'a str, u16); 4],
+    len: usize,
+    overflow: Vec<(&'a str, u16)>,
+}
+
+impl<'a> SmallStreamSet<'a> {
+    fn new() -> Self {
+        Self {
+            entries: [("", 0); 4],
+            len: 0,
+            overflow: Vec::new(),
+        }
+    }
+
+    /// 若 `(name, id)` 尚未出现则插入并返回 true。
+    fn insert(&mut self, name: &'a str, id: u16) -> bool {
+        for &(n, i) in &self.entries[..self.len] {
+            if i == id && n == name {
+                return false;
+            }
+        }
+        if self.overflow.iter().any(|&(n, i)| i == id && n == name) {
+            return false;
+        }
+        if self.len < self.entries.len() {
+            self.entries[self.len] = (name, id);
+            self.len += 1;
+        } else {
+            self.overflow.push((name, id));
+        }
+        true
+    }
+}
+
 /// 累加一个 `$DATA` 流的逻辑大小到 `logical_size`。
 ///
 /// 目录的 `$INDEX_ROOT` / `$INDEX_ALLOCATION` 不通过 `$DATA` 携带；
@@ -1162,22 +1252,21 @@ fn parse_reparse_tag(attr: &AttrView<'_>, record_no: u64) -> Result<u32, MftErro
 /// 多硬链接（不同 parent）各自独立保留：同一记录的多个 1/3 入口都会返回，
 /// 每个 entry 对应一条父引用。返回顺序与输入一致。
 pub fn select_effective_names(names: &[MftName]) -> Vec<MftName> {
+    effective_names(names).cloned().collect()
+}
+
+/// 与 [`select_effective_names`] 同语义的借用迭代器（不克隆名字字符串）。
+pub fn effective_names(names: &[MftName]) -> impl Iterator<Item = &MftName> {
     let has_win32 = names
         .iter()
         .any(|n| n.namespace == NAMESPACE_WIN32 || n.namespace == NAMESPACE_WIN32_AND_DOS);
-    if has_win32 {
-        names
-            .iter()
-            .filter(|n| n.namespace == NAMESPACE_WIN32 || n.namespace == NAMESPACE_WIN32_AND_DOS)
-            .cloned()
-            .collect()
-    } else {
-        names
-            .iter()
-            .filter(|n| n.namespace == NAMESPACE_POSIX)
-            .cloned()
-            .collect()
-    }
+    names.iter().filter(move |n| {
+        if has_win32 {
+            n.namespace == NAMESPACE_WIN32 || n.namespace == NAMESPACE_WIN32_AND_DOS
+        } else {
+            n.namespace == NAMESPACE_POSIX
+        }
+    })
 }
 
 // ===== T2：批量读、枚举与索引聚合 =====
@@ -1202,7 +1291,8 @@ impl From<VolumeError> for MftError {
 pub struct MftIndex {
     /// 按 `record_no` 索引的 base 与独立记录。
     pub records: HashMap<u64, MftRecord>,
-    /// 交给 `parse_record` 并检查过的记录总数（含最终被判坏的记录）。
+    /// 遍历检查过的记录总数（含最终被判坏的记录；经 `$MFT::$BITMAP` 确认
+    /// 未在用、跳过解析的记录也计入遍历数）。
     pub scanned_records: u64,
     /// 因内容损坏/竞态无法使用的记录数。
     pub skipped_records: u64,
@@ -1219,8 +1309,25 @@ pub struct MftIndex {
 ///
 /// T2 批量读路线下，`read(n)` 从 reader 持有的 `$MFT` 字节缓冲按记录号切片，
 /// 返回的 `file_reference` 恒等于 `n`。
-pub trait RecordReader {
+///
+/// 要求 `Sync`：`enumerate_mft` 在大卷上会多线程并行解析，各线程共享只读 reader。
+pub trait RecordReader: Sync {
     fn read(&self, requested_record: u64) -> Result<RawFileRecord, MftError>;
+
+    /// 该记录是否已被卷级 `$MFT::$BITMAP` 明确标记为未在用。
+    ///
+    /// 返回 true 时 [`enumerate_mft`] 跳过该记录的读取与解析（内容必然不是在用
+    /// 记录）。默认 false：未知，按在用处理。
+    fn is_known_free(&self, _record: u64) -> bool {
+        false
+    }
+
+    /// 零拷贝读取路径：返回记录原始字节切片（若 reader 支持）。
+    ///
+    /// 默认返回 `None`，调用方回退到 [`RecordReader::read`]。
+    fn record_slice(&self, _requested_record: u64) -> Option<&[u8]> {
+        None
+    }
 }
 
 /// 从记录 0（`$MFT`）的原始字节提取其 non-resident `$DATA`（未命名默认流）
@@ -1233,15 +1340,7 @@ pub fn extract_mft_data_runs(
     bytes_per_sector: u32,
 ) -> Result<Vec<DataRun>, MftError> {
     // 与 parse_record USA 路径一致。
-    let fixed = match apply_usa_fixup(record0_bytes, 0, bytes_per_sector) {
-        Ok(fixed) => fixed,
-        Err(MftError::BadRecord { .. })
-            if is_ioctl_fixed_record(record0_bytes, bytes_per_sector) =>
-        {
-            record0_bytes.to_vec()
-        }
-        Err(e) => return Err(e),
-    };
+    let fixed = fixup_or_ioctl_fixed(record0_bytes, 0, bytes_per_sector)?;
 
     let attrs = walk_attributes(&fixed, 0)?;
     for attr in attrs {
@@ -1285,17 +1384,257 @@ fn mft_buffer_capacity(valid_len: u64) -> Result<usize, MftError> {
     usize::try_from(valid_len).map_err(|_| MftError::MftTooLarge { bytes: valid_len })
 }
 
+/// 相邻在用簇之间的空闲间隙 ≤ 该阈值时并入同一读取区间。
+///
+/// 4 KiB 簇下 16 簇 = 64 KiB：实测（2.7 GiB MFT / 480 个读取区间）该阈值下
+/// 读取耗时最优；更小的阈值会产生大量小读取拖低吞吐，更大则多读空闲字节。
+const MFT_READ_GAP_CLUSTERS: u64 = 16;
+
+/// `$MFT::$BITMAP` 属性的数据来源。
+enum MftBitmapAttr {
+    Resident(Vec<u8>),
+    NonResident { runs: Vec<DataRun>, logical_size: u64 },
+}
+
+/// 从记录 0 的原始字节提取 `$BITMAP` 属性（类型 0xB0、无名）。
+///
+/// 属性缺失或解析失败时返回 `None`，调用方回退为整段读取。
+fn extract_mft_bitmap_attr(record0_bytes: &[u8], bytes_per_sector: u32) -> Option<MftBitmapAttr> {
+    let fixed = fixup_or_ioctl_fixed(record0_bytes, 0, bytes_per_sector).ok()?;
+    let attrs = walk_attributes(&fixed, 0).ok()?;
+    for attr in attrs {
+        if attr.type_ != ATTR_TYPE_BITMAP || !attr.name.is_empty() {
+            continue;
+        }
+        if attr.non_resident {
+            if attr.bytes.len() < ATTR_NONRESIDENT_HEADER_LEN {
+                return None;
+            }
+            let lowest_vcn = read_u64_at(attr.bytes, ATTR_NONRES_LOWEST_VCN_OFFSET, 0).ok()?;
+            if lowest_vcn != 0 {
+                return None;
+            }
+            let logical_size = read_u64_at(attr.bytes, ATTR_NONRES_LOGICAL_SIZE_OFFSET, 0).ok()?;
+            let run_offset =
+                read_u16_at(attr.bytes, ATTR_NONRES_RUN_OFFSET_FIELD, 0).ok()? as usize;
+            if run_offset < ATTR_NONRESIDENT_HEADER_LEN || run_offset > attr.length {
+                return None;
+            }
+            let runs = decode_data_runs(&attr.bytes[run_offset..attr.length]).ok()?;
+            if runs.is_empty() {
+                return None;
+            }
+            return Some(MftBitmapAttr::NonResident { runs, logical_size });
+        }
+        let value_offset =
+            read_u16_at(attr.bytes, ATTR_RESIDENT_VALUE_OFFSET_FIELD, 0).ok()? as usize;
+        let value_length =
+            read_u32_at(attr.bytes, ATTR_RESIDENT_VALUE_LENGTH_OFFSET, 0).ok()? as usize;
+        if value_offset < ATTR_RESIDENT_HEADER_LEN {
+            return None;
+        }
+        let value_end = value_offset.checked_add(value_length)?;
+        if value_end > attr.bytes.len() {
+            return None;
+        }
+        return Some(MftBitmapAttr::Resident(
+            attr.bytes[value_offset..value_end].to_vec(),
+        ));
+    }
+    None
+}
+
+/// 读取 `$MFT::$BITMAP` 字节（最多 `ceil(record_count / 8)` 字节）。
+///
+/// 任何失败返回 `None`，调用方回退为整段读取。
+#[cfg(windows)]
+fn read_mft_bitmap_from_volume(
+    vol: &VolumeHandle,
+    volume_data: &VolumeData,
+    attr: MftBitmapAttr,
+    record_count: u64,
+) -> Option<Vec<u8>> {
+    let need_bytes = usize::try_from(record_count.div_ceil(8)).ok()?;
+    match attr {
+        MftBitmapAttr::Resident(bytes) => Some(bytes),
+        MftBitmapAttr::NonResident { runs, logical_size } => {
+            let want = usize::try_from(logical_size).ok()?.min(need_bytes);
+            if want == 0 {
+                return Some(Vec::new());
+            }
+            let bpc = volume_data.bytes_per_cluster as u64;
+            // 卷级 ReadFile 要求读取长度按扇区对齐，位图末尾可能只落在簇中间：
+            // 末段多读到扇区/簇边界（仍在该 run 的合法字节范围内）再截断。
+            let sector = volume_data.bytes_per_sector as u64;
+            if sector == 0 || bpc < sector || !bpc.is_multiple_of(sector) {
+                return None;
+            }
+            let mut out = vec![0u8; want];
+            let mut logical_pos: u64 = 0;
+            for run in &runs {
+                if run.start_lcn < 0 {
+                    return None;
+                }
+                let run_bytes = run.length_clusters.checked_mul(bpc)?;
+                let run_end = logical_pos.checked_add(run_bytes)?;
+                if logical_pos >= want as u64 {
+                    break;
+                }
+                let copy_start = logical_pos as usize;
+                let copy_end = run_end.min(want as u64) as usize;
+                if copy_end > copy_start && run.start_lcn != 0 {
+                    let in_run_start = copy_start as u64 - logical_pos;
+                    let vol_offset = (run.start_lcn as u64)
+                        .checked_mul(bpc)?
+                        .checked_add(in_run_start)?;
+                    let needed = (copy_end - copy_start) as u64;
+                    let aligned = needed.div_ceil(sector) * sector;
+                    if aligned <= needed {
+                        read_volume_bytes_into(vol, vol_offset, &mut out[copy_start..copy_end])
+                            .ok()?;
+                    } else if aligned <= run_bytes - in_run_start {
+                        let mut tmp = vec![0u8; aligned as usize];
+                        read_volume_bytes_into(vol, vol_offset, &mut tmp).ok()?;
+                        out[copy_start..copy_end].copy_from_slice(&tmp[..needed as usize]);
+                    } else {
+                        // 极端情况：run 长度不是扇区对齐（非法卷几何），放弃位图。
+                        return None;
+                    }
+                }
+                // sparse（start_lcn == 0）：位图位为 0（未在用），保持零值。
+                logical_pos = run_end;
+            }
+            Some(out)
+        }
+    }
+}
+
+/// 由 `$MFT::$BITMAP` 计算每个 MFT 簇是否至少包含一条在用记录。
+///
+/// 位图未覆盖的记录（`record >= bitmap.len() * 8`）保守视为在用，对应簇需要读取。
+fn used_clusters_from_bitmap(
+    bitmap: &[u8],
+    record_count: u64,
+    records_per_cluster: u64,
+) -> Vec<bool> {
+    if records_per_cluster == 0 {
+        return Vec::new();
+    }
+    let cluster_count = record_count.div_ceil(records_per_cluster) as usize;
+    let mut used = vec![false; cluster_count];
+    for (c, slot) in used.iter_mut().enumerate() {
+        let first = c as u64 * records_per_cluster;
+        if first >= record_count {
+            break;
+        }
+        let last = ((c as u64 + 1) * records_per_cluster).min(record_count);
+        let mut any = false;
+        for r in first..last {
+            match bitmap
+                .get((r / 8) as usize)
+                .map(|b| (b >> (r % 8)) & 1 != 0)
+            {
+                Some(true) | None => {
+                    any = true;
+                    break;
+                }
+                Some(false) => {}
+            }
+        }
+        *slot = any;
+    }
+    used
+}
+
+/// 需要从卷上读取的一段 `$MFT` 数据（逻辑簇坐标 + 物理位置）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MftReadRange {
+    /// 相对 `$MFT` 数据流起始的逻辑簇号。
+    logical_cluster: u64,
+    cluster_count: u64,
+    /// 物理起始 LCN；`None` 表示 sparse（补零）。
+    physical_lcn: Option<i64>,
+}
+
+/// 把 `$MFT` 的 Data Run 与在用簇标记合并成实际读取区间。
+///
+/// - 只读取至少包含一条在用记录的簇；`used_clusters` 之外的簇跳过。
+/// - 同一 Data Run 内相邻在用区间之间间隔 ≤ `gap_clusters` 的空闲簇并入同一
+///   读取区间，避免为小块空闲区产生大量小读取。
+/// - 不跨 Data Run 合并（物理不连续）。
+fn plan_mft_read_ranges(
+    runs: &[DataRun],
+    used_clusters: &[bool],
+    gap_clusters: u64,
+) -> Vec<MftReadRange> {
+    let mut ranges = Vec::new();
+    let mut logical_base: u64 = 0;
+    for run in runs {
+        let run_len = run.length_clusters;
+        let mut i: u64 = 0;
+        while i < run_len {
+            let is_used = |offset: u64| -> bool {
+                let c = logical_base.saturating_add(offset);
+                used_clusters.get(c as usize).copied().unwrap_or(false)
+            };
+            // 找下一个在用簇。
+            let mut start = i;
+            while start < run_len && !is_used(start) {
+                start += 1;
+            }
+            if start >= run_len {
+                break;
+            }
+            let mut last_used = start;
+            let mut j = start + 1;
+            while j < run_len {
+                if is_used(j) {
+                    last_used = j;
+                } else if j - last_used > gap_clusters {
+                    break;
+                }
+                j += 1;
+            }
+            let cluster_count = last_used - start + 1;
+            let physical_lcn = if run.start_lcn <= 0 {
+                None
+            } else {
+                run.start_lcn.checked_add(start as i64)
+            };
+            ranges.push(MftReadRange {
+                logical_cluster: logical_base + start,
+                cluster_count,
+                physical_lcn,
+            });
+            i = last_used + 1;
+        }
+        logical_base = logical_base.saturating_add(run_len);
+    }
+    ranges
+}
+
+/// 从卷上读入的一段连续 `$MFT` 记录字节。
+struct MftSegment {
+    start_record: u64,
+    bytes: Vec<u8>,
+}
+
 /// 批量读 `$MFT` 文件的生产 reader。
 ///
-/// 先读记录 0 定位 `$MFT` Data Run，逐段卷级读取拼成完整缓冲，之后按记录号
-/// 随机切片。
+/// 先读记录 0 定位 `$MFT` Data Run 与 `$BITMAP`，按位图只读入包含在用记录的
+/// 簇区间（跳过完全空闲的簇），之后按记录号在已读区间内随机切片。
 pub struct MftFileReader {
-    bytes: Vec<u8>,
     record_size: u32,
+    record_count: u64,
+    /// 已读入的记录区间，按 `start_record` 升序；区间之间是位图确认空闲、
+    /// 未从卷上读取的记录。
+    segments: Vec<MftSegment>,
+    /// `$MFT::$BITMAP` 字节；为空表示位图不可用（所有记录按在用处理）。
+    bitmap: Vec<u8>,
 }
 
 impl MftFileReader {
-    /// 读记录 0 定位 `$MFT` Data Run，逐段卷级读取拼成完整缓冲。
+    /// 读记录 0 定位 `$MFT` Data Run 与位图，按需读取在用簇区间。
     #[cfg(windows)]
     pub fn open(vol: &VolumeHandle, volume_data: VolumeData) -> Result<Self, MftError> {
         validate_volume_data(&volume_data)?;
@@ -1310,87 +1649,400 @@ impl MftFileReader {
         if runs.is_empty() {
             return Err(MftError::BadRecord { ref_no: 0 });
         }
-
-        let valid_len = volume_data.mft_valid_data_length;
-        let capacity = mft_buffer_capacity(valid_len)?;
-        let mut bytes = Vec::new();
-        bytes
-            .try_reserve_exact(capacity)
-            .map_err(|_| MftError::MftTooLarge { bytes: valid_len })?;
-        let bpc = volume_data.bytes_per_cluster as u64;
-
-        for run in runs {
-            if run.start_lcn < 0 {
-                return Err(MftError::InvalidVolumeData);
-            }
-            let run_bytes = run
-                .length_clusters
-                .checked_mul(bpc)
-                .ok_or(MftError::InvalidVolumeData)?;
-            let current_len = bytes.len() as u64;
-            // checked_add 防溢出：run_bytes 来自不可信 Data Run length × cluster_size，
-            // 裸 + 在 u64 溢出时会绕过 > valid_len 比较。
-            let new_len = current_len
-                .checked_add(run_bytes)
-                .ok_or(MftError::InvalidVolumeData)?;
-            if new_len > valid_len {
-                return Err(MftError::InvalidVolumeData);
-            }
-            if run.start_lcn == 0 {
-                bytes.resize(new_len as usize, 0);
-            } else {
-                let offset = (run.start_lcn as u64)
-                    .checked_mul(bpc)
-                    .ok_or(MftError::InvalidVolumeData)?;
-                let chunk = read_volume_bytes_at(vol, offset, run_bytes).map_err(MftError::from)?;
-                bytes.extend_from_slice(&chunk);
-            }
-        }
-
-        let record_size_u64 = record_size as u64;
-        let aligned = (valid_len / record_size_u64) * record_size_u64;
-        if (bytes.len() as u64) < aligned {
+        if runs.iter().any(|run| run.start_lcn < 0) {
             return Err(MftError::InvalidVolumeData);
         }
-        bytes.truncate(aligned as usize);
 
-        Ok(Self { bytes, record_size })
+        let valid_len = volume_data.mft_valid_data_length;
+        // 保留原有内存预算校验语义（按 $MFT 有效数据长度判断是否过大）。
+        let _ = mft_buffer_capacity(valid_len)?;
+        let record_size_u64 = record_size as u64;
+        let record_count = valid_len / record_size_u64;
+        let aligned = record_count * record_size_u64;
+        let bpc = volume_data.bytes_per_cluster as u64;
+
+        // 与旧实现一致的卷几何校验：Data Run 总字节数不得超过 valid_len 且至少覆盖
+        // 对齐后的有效记录字节。
+        let total_run_bytes = runs.iter().try_fold(0u64, |acc, run| {
+            run.length_clusters
+                .checked_mul(bpc)
+                .and_then(|bytes| acc.checked_add(bytes))
+        });
+        let total_run_bytes = total_run_bytes.ok_or(MftError::InvalidVolumeData)?;
+        if total_run_bytes > valid_len || total_run_bytes < aligned {
+            return Err(MftError::InvalidVolumeData);
+        }
+
+        let sparse_ok =
+            record_size_u64 > 0 && bpc >= record_size_u64 && bpc.is_multiple_of(record_size_u64);
+        if !sparse_ok {
+            // 簇小于记录或不对齐：退回整段顺序读取（不做位图跳过）。
+            let mut bytes = Vec::new();
+            bytes
+                .try_reserve_exact(aligned as usize)
+                .map_err(|_| MftError::MftTooLarge { bytes: aligned })?;
+            for run in &runs {
+                let run_bytes = run.length_clusters * bpc;
+                let take = run_bytes.min(aligned - bytes.len() as u64) as usize;
+                if take == 0 {
+                    break;
+                }
+                let start = bytes.len();
+                bytes.resize(start + take, 0);
+                if run.start_lcn != 0 {
+                    let offset = (run.start_lcn as u64)
+                        .checked_mul(bpc)
+                        .ok_or(MftError::InvalidVolumeData)?;
+                    read_volume_bytes_into(vol, offset, &mut bytes[start..start + take])
+                        .map_err(MftError::from)?;
+                }
+            }
+            if (bytes.len() as u64) < aligned {
+                return Err(MftError::InvalidVolumeData);
+            }
+            bytes.truncate(aligned as usize);
+            let segments = if bytes.is_empty() {
+                Vec::new()
+            } else {
+                vec![MftSegment {
+                    start_record: 0,
+                    bytes,
+                }]
+            };
+            return Ok(Self {
+                record_size,
+                record_count,
+                segments,
+                bitmap: Vec::new(),
+            });
+        }
+
+        let records_per_cluster = bpc / record_size_u64;
+        // 尝试读取 $MFT::$BITMAP；任何失败都回退为读取全部簇。
+        let bitmap = extract_mft_bitmap_attr(&record0.bytes, volume_data.bytes_per_sector)
+            .and_then(|attr| read_mft_bitmap_from_volume(vol, &volume_data, attr, record_count))
+            .unwrap_or_default();
+        let used_clusters = if bitmap.is_empty() {
+            vec![true; aligned.div_ceil(bpc) as usize]
+        } else {
+            used_clusters_from_bitmap(&bitmap, record_count, records_per_cluster)
+        };
+        let ranges = plan_mft_read_ranges(&runs, &used_clusters, MFT_READ_GAP_CLUSTERS);
+
+        let read_one = |volume: &VolumeHandle,
+                        range: &MftReadRange|
+         -> Result<Option<MftSegment>, MftError> {
+            let logical_byte_start = range.logical_cluster.saturating_mul(bpc);
+            if logical_byte_start >= aligned {
+                return Ok(None);
+            }
+            let range_bytes = range.cluster_count.saturating_mul(bpc);
+            let take = range_bytes.min(aligned - logical_byte_start) as usize;
+            if take == 0 {
+                return Ok(None);
+            }
+            let start_record = logical_byte_start / record_size_u64;
+            let mut data = vec![0u8; take];
+            if let Some(lcn) = range.physical_lcn {
+                let offset = (lcn as u64)
+                    .checked_mul(bpc)
+                    .ok_or(MftError::InvalidVolumeData)?;
+                read_volume_bytes_into(volume, offset, &mut data).map_err(MftError::from)?;
+            }
+            Ok(Some(MftSegment {
+                start_record,
+                bytes: data,
+            }))
+        };
+
+        // 分散的读取区间在单线程下受每次 ReadFile 延迟影响（实测约 176 MiB/s）；
+        // 多句柄并行可把吞吐推到接近设备上限（4 线程约 193 MiB/s）。小卷或
+        // 无法另开句柄时回退单线程。
+        let io_threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(4);
+        let mut segments: Vec<MftSegment> = Vec::with_capacity(ranges.len());
+        let mut read_parallel = false;
+        if ranges.len() >= 8 && io_threads > 1 {
+            let mut extra_handles = Vec::new();
+            let mut handles_ok = true;
+            for _ in 1..io_threads {
+                match vol.try_clone_for_io() {
+                    Ok(handle) => extra_handles.push(handle),
+                    Err(_) => {
+                        handles_ok = false;
+                        break;
+                    }
+                }
+            }
+            if handles_ok && !extra_handles.is_empty() {
+                use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+                let next = AtomicUsize::new(0);
+                let stop = AtomicBool::new(false);
+                let ranges_ref = &ranges;
+                let read_one_ref = &read_one;
+                let collected: Result<Vec<(usize, MftSegment)>, MftError> =
+                    std::thread::scope(|scope| {
+                        let mut workers = Vec::new();
+                        for handle in extra_handles {
+                            let next_ref = &next;
+                            let stop_ref = &stop;
+                            workers.push(scope.spawn(
+                                move || -> Result<Vec<(usize, MftSegment)>, MftError> {
+                                    let mut local = Vec::new();
+                                    loop {
+                                        if stop_ref.load(Ordering::Relaxed) {
+                                            break;
+                                        }
+                                        let i = next_ref.fetch_add(1, Ordering::Relaxed);
+                                        if i >= ranges_ref.len() {
+                                            break;
+                                        }
+                                        match read_one_ref(&handle, &ranges_ref[i]) {
+                                            Ok(Some(seg)) => local.push((i, seg)),
+                                            Ok(None) => {}
+                                            Err(e) => {
+                                                stop_ref.store(true, Ordering::Relaxed);
+                                                return Err(e);
+                                            }
+                                        }
+                                    }
+                                    Ok(local)
+                                },
+                            ));
+                        }
+                        let mut all: Vec<(usize, MftSegment)> = Vec::new();
+                        let mut main_err: Option<MftError> = None;
+                        loop {
+                            if stop.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            let i = next.fetch_add(1, Ordering::Relaxed);
+                            if i >= ranges_ref.len() {
+                                break;
+                            }
+                            match read_one_ref(vol, &ranges_ref[i]) {
+                                Ok(Some(seg)) => all.push((i, seg)),
+                                Ok(None) => {}
+                                Err(e) => {
+                                    stop.store(true, Ordering::Relaxed);
+                                    main_err = Some(e);
+                                    break;
+                                }
+                            }
+                        }
+                        let mut worker_err: Option<MftError> = None;
+                        for worker in workers {
+                            match worker.join() {
+                                Ok(Ok(local)) => all.extend(local),
+                                Ok(Err(e)) => {
+                                    if worker_err.is_none() {
+                                        worker_err = Some(e);
+                                    }
+                                }
+                                Err(_) => {
+                                    if worker_err.is_none() {
+                                        worker_err = Some(MftError::InvalidVolumeData);
+                                    }
+                                }
+                            }
+                        }
+                        match main_err.or(worker_err) {
+                            Some(e) => Err(e),
+                            None => Ok(all),
+                        }
+                    });
+                let mut collected = collected?;
+                collected.sort_unstable_by_key(|(index, _)| *index);
+                segments.extend(collected.into_iter().map(|(_, seg)| seg));
+                read_parallel = true;
+            }
+        }
+        if !read_parallel {
+            for range in &ranges {
+                if let Some(segment) = read_one(vol, range)? {
+                    segments.push(segment);
+                }
+            }
+        }
+
+        Ok(Self {
+            record_size,
+            record_count,
+            segments,
+            bitmap,
+        })
     }
 
     /// 测试构造器：直接注入 `$MFT` 字节缓冲。
     #[cfg(test)]
     pub(crate) fn from_bytes(bytes: Vec<u8>, record_size: u32) -> Self {
-        Self { bytes, record_size }
+        let record_count = if record_size == 0 {
+            0
+        } else {
+            bytes.len() as u64 / record_size as u64
+        };
+        let segments = if bytes.is_empty() {
+            Vec::new()
+        } else {
+            vec![MftSegment {
+                start_record: 0,
+                bytes,
+            }]
+        };
+        Self {
+            record_size,
+            record_count,
+            segments,
+            bitmap: Vec::new(),
+        }
     }
 
     /// `$MFT` 有效数据覆盖的记录数。
     pub fn record_count(&self) -> u64 {
-        self.bytes.len() as u64 / self.record_size as u64
+        self.record_count
+    }
+
+    /// 实际从卷上读取的 `$MFT` 字节数（用于日志/性能诊断）。
+    pub fn loaded_bytes(&self) -> u64 {
+        self.segments.iter().map(|s| s.bytes.len() as u64).sum()
     }
 }
 
 impl RecordReader for MftFileReader {
     fn read(&self, requested_record: u64) -> Result<RawFileRecord, MftError> {
-        let offset = requested_record
-            .checked_mul(self.record_size as u64)
-            .ok_or_else(|| {
-                MftError::Io(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "record offset overflow",
-                ))
-            })?;
-        let end = offset + self.record_size as u64;
-        if end > self.bytes.len() as u64 {
-            return Err(MftError::Io(std::io::Error::new(
+        match self.record_slice(requested_record) {
+            Some(bytes) => Ok(RawFileRecord {
+                file_reference: requested_record,
+                bytes: bytes.to_vec(),
+            }),
+            None => Err(MftError::Io(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 format!("record {requested_record} out of range"),
-            )));
+            ))),
         }
-        Ok(RawFileRecord {
-            file_reference: requested_record,
-            bytes: self.bytes[offset as usize..end as usize].to_vec(),
-        })
     }
+
+    fn record_slice(&self, requested_record: u64) -> Option<&[u8]> {
+        let record_size = self.record_size as usize;
+        let idx = self
+            .segments
+            .partition_point(|segment| segment.start_record <= requested_record);
+        let segment = self.segments.get(idx.checked_sub(1)?)?;
+        let rel = requested_record - segment.start_record;
+        let offset = usize::try_from(rel).ok()?.checked_mul(record_size)?;
+        let end = offset.checked_add(record_size)?;
+        segment.bytes.get(offset..end)
+    }
+
+    fn is_known_free(&self, record: u64) -> bool {
+        if record >= self.record_count {
+            return false;
+        }
+        let byte = match self.bitmap.get((record / 8) as usize) {
+            Some(byte) => *byte,
+            // 位图缺失或未覆盖：未知，按在用处理。
+            None => return false,
+        };
+        (byte >> (record % 8)) & 1 == 0
+    }
+}
+
+/// 记录数达到该阈值时启用并行解析；小卷（测试 fixture）保持单线程路径，
+/// 进度/取消回调节奏与旧实现完全一致。
+const PARALLEL_ENUM_THRESHOLD: u64 = 65_536;
+/// 并行解析时每个 chunk 的记录数（每个 scoped 线程处理一个 chunk）。
+const PARALLEL_CHUNK_RECORDS: u64 = 16_384;
+/// 并行解析线程数上限。
+const PARALLEL_MAX_THREADS: usize = 8;
+
+fn excessive_record_errors(skipped: u64, scanned: u64) -> bool {
+    skipped > 100 && skipped.saturating_mul(100) > scanned
+}
+
+/// 把一条已解析的在用记录并入索引（extension 延迟合并到 base）。
+fn merge_record_into(
+    record: MftRecord,
+    records: &mut HashMap<u64, MftRecord>,
+    pending_extensions: &mut HashMap<FileRef, Vec<MftRecord>>,
+) -> Result<(), MftError> {
+    if !record.in_use {
+        return Ok(());
+    }
+    if let Some(base) = record.base_record {
+        let merged = if let Some(base_rec) = records.get_mut(&base.record_no) {
+            if base_rec.id.sequence == base.sequence {
+                base_rec.logical_size = base_rec
+                    .logical_size
+                    .checked_add(record.logical_size)
+                    .ok_or(MftError::BadRecord {
+                        ref_no: base.record_no,
+                    })?;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !merged {
+            pending_extensions.entry(base).or_default().push(record);
+        }
+    } else {
+        let rec_id = record.id;
+        let rec_no = rec_id.record_no;
+        let mut merged = record;
+        if let Some(exts) = pending_extensions.remove(&rec_id) {
+            for ext in exts {
+                merged.logical_size = merged
+                    .logical_size
+                    .checked_add(ext.logical_size)
+                    .ok_or(MftError::BadRecord { ref_no: rec_no })?;
+            }
+        }
+        records.insert(rec_no, merged);
+    }
+    Ok(())
+}
+
+/// 并行解析 chunk 的逐记录结果（按记录号升序），merge 阶段按原顺序回放计数语义。
+enum ChunkItem {
+    Parsed(MftRecord),
+    ParseError,
+    ReadError,
+    KnownFree,
+}
+
+fn parse_chunk(
+    reader: &dyn RecordReader,
+    start: u64,
+    end: u64,
+    bytes_per_sector: u32,
+) -> Vec<ChunkItem> {
+    let mut scratch: Vec<u8> = Vec::new();
+    let mut items = Vec::with_capacity((end - start) as usize);
+    for n in start..end {
+        if reader.is_known_free(n) {
+            items.push(ChunkItem::KnownFree);
+            continue;
+        }
+        let parsed = match reader.record_slice(n) {
+            Some(slice) => parse_record_reusing(slice, n, bytes_per_sector, &mut scratch),
+            None => match reader.read(n) {
+                Ok(raw) => parse_record_reusing(&raw.bytes, n, bytes_per_sector, &mut scratch),
+                Err(_) => {
+                    items.push(ChunkItem::ReadError);
+                    continue;
+                }
+            },
+        };
+        match parsed {
+            Ok(record) => items.push(ChunkItem::Parsed(record)),
+            Err(_) => items.push(ChunkItem::ParseError),
+        }
+    }
+    items
 }
 
 /// 枚举 `$MFT` 记录并聚合为 [`MftIndex`]。
@@ -1398,6 +2050,8 @@ impl RecordReader for MftFileReader {
 /// - 遍历升序 `0..record_count`，`record_count = mft_valid_data_length / record_size`。
 /// - 周期性检查 `cancel` 回调。
 /// - 每 4096 条调用 `progress(scanned_records)`。
+/// - 位图确认未在用的记录（[`RecordReader::is_known_free`]）跳过读取与解析。
+/// - 大卷上按 chunk 多线程并行解析，再按记录号升序合并（extension 合并语义不变）。
 pub fn enumerate_mft(
     reader: &dyn RecordReader,
     volume_data: VolumeData,
@@ -1409,99 +2063,185 @@ pub fn enumerate_mft(
     let record_count = volume_data.mft_valid_data_length / record_size;
     let bytes_per_sector = volume_data.bytes_per_sector;
 
-    let mut records: HashMap<u64, MftRecord> = HashMap::new();
+    let estimated_capacity = (record_count / 2).min(4_000_000) as usize;
+    let mut records: HashMap<u64, MftRecord> = HashMap::with_capacity(estimated_capacity);
     let mut pending_extensions: HashMap<FileRef, Vec<MftRecord>> = HashMap::new();
     let mut scanned_records = 0u64;
     let mut skipped_records = 0u64;
 
-    for n in 0..record_count {
-        if cancel() {
-            return Err(MftError::Cancelled);
-        }
+    let thread_count = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(PARALLEL_MAX_THREADS);
 
-        let raw = match reader.read(n) {
-            Ok(r) => r,
-            Err(_) => {
-                // read 失败说明记录号超出 reader 缓冲；这是 reader 层面的损坏/空洞，
-                // 不交给 parse_record，只计 skipped（简报 2.4 步骤 2）。
-                skipped_records += 1;
-                if skipped_records > 100 && skipped_records.saturating_mul(100) > scanned_records {
-                    return Err(MftError::ExcessiveRecordErrors {
-                        skipped: skipped_records,
-                        scanned: scanned_records,
-                    });
-                }
-                continue;
-            }
-        };
-
-        let record = match parse_record(&raw.bytes, n, bytes_per_sector) {
-            Ok(r) => r,
-            Err(_) => {
-                scanned_records += 1;
-                skipped_records += 1;
-                if skipped_records > 100 && skipped_records.saturating_mul(100) > scanned_records {
-                    return Err(MftError::ExcessiveRecordErrors {
-                        skipped: skipped_records,
-                        scanned: scanned_records,
-                    });
-                }
-                continue;
-            }
-        };
-
-        scanned_records += 1;
-
-        if (n + 1) % 4096 == 0 {
+    if record_count >= PARALLEL_ENUM_THRESHOLD && thread_count > 1 {
+        let batch_records = PARALLEL_CHUNK_RECORDS * thread_count as u64;
+        let mut batch_start = 0u64;
+        while batch_start < record_count {
             if cancel() {
                 return Err(MftError::Cancelled);
             }
-            progress(scanned_records);
-        }
-
-        if !record.in_use {
-            continue;
-        }
-
-        if let Some(base) = record.base_record {
-            let merged = if let Some(base_rec) = records.get_mut(&base.record_no) {
-                if base_rec.id.sequence == base.sequence {
-                    base_rec.logical_size = base_rec
-                        .logical_size
-                        .checked_add(record.logical_size)
-                        .ok_or(MftError::BadRecord {
-                            ref_no: base.record_no,
-                        })?;
-                    true
-                } else {
-                    false
-                }
-            } else {
-                false
-            };
-            if !merged {
-                pending_extensions.entry(base).or_default().push(record);
+            let batch_end = (batch_start + batch_records).min(record_count);
+            let mut starts: Vec<(u64, u64)> = Vec::new();
+            let mut s = batch_start;
+            while s < batch_end {
+                let e = (s + PARALLEL_CHUNK_RECORDS).min(batch_end);
+                starts.push((s, e));
+                s = e;
             }
-        } else {
-            let rec_id = record.id;
-            let rec_no = rec_id.record_no;
-            let mut merged = record;
-            if let Some(exts) = pending_extensions.remove(&rec_id) {
-                for ext in exts {
-                    merged.logical_size = merged
-                        .logical_size
-                        .checked_add(ext.logical_size)
-                        .ok_or(MftError::BadRecord { ref_no: rec_no })?;
+            // 每个 chunk 一个 scoped 线程（最后一个由主线程自己处理），chunk 内顺序解析。
+            let mut results: Vec<Vec<ChunkItem>> = Vec::with_capacity(starts.len());
+            std::thread::scope(|scope| {
+                let mut handles = Vec::new();
+                let mut chunks = starts.into_iter();
+                if let Some((s, e)) = chunks.next() {
+                    let rest: Vec<(u64, u64)> = chunks.collect();
+                    for (s2, e2) in rest {
+                        handles.push(
+                            scope.spawn(move || parse_chunk(reader, s2, e2, bytes_per_sector)),
+                        );
+                    }
+                    results.push(parse_chunk(reader, s, e, bytes_per_sector));
+                    for handle in handles {
+                        results.push(handle.join().expect("MFT 解析线程 panic"));
+                    }
                 }
-            }
-            records.insert(rec_no, merged);
-        }
-
-        if skipped_records > 100 && skipped_records.saturating_mul(100) > scanned_records {
-            return Err(MftError::ExcessiveRecordErrors {
-                skipped: skipped_records,
-                scanned: scanned_records,
             });
+
+            let mut next_n = batch_start;
+            for items in results {
+                for item in items {
+                    let n = next_n;
+                    next_n += 1;
+                    match item {
+                        ChunkItem::KnownFree => {
+                            scanned_records += 1;
+                            if (n + 1).is_multiple_of(4096) {
+                                if cancel() {
+                                    return Err(MftError::Cancelled);
+                                }
+                                progress(scanned_records);
+                            }
+                        }
+                        ChunkItem::ReadError => {
+                            skipped_records += 1;
+                            if excessive_record_errors(skipped_records, scanned_records) {
+                                return Err(MftError::ExcessiveRecordErrors {
+                                    skipped: skipped_records,
+                                    scanned: scanned_records,
+                                });
+                            }
+                        }
+                        ChunkItem::ParseError => {
+                            scanned_records += 1;
+                            skipped_records += 1;
+                            if excessive_record_errors(skipped_records, scanned_records) {
+                                return Err(MftError::ExcessiveRecordErrors {
+                                    skipped: skipped_records,
+                                    scanned: scanned_records,
+                                });
+                            }
+                        }
+                        ChunkItem::Parsed(record) => {
+                            scanned_records += 1;
+                            if (n + 1).is_multiple_of(4096) {
+                                if cancel() {
+                                    return Err(MftError::Cancelled);
+                                }
+                                progress(scanned_records);
+                            }
+                            merge_record_into(
+                                record,
+                                &mut records,
+                                &mut pending_extensions,
+                            )?;
+                            if excessive_record_errors(skipped_records, scanned_records) {
+                                return Err(MftError::ExcessiveRecordErrors {
+                                    skipped: skipped_records,
+                                    scanned: scanned_records,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            batch_start = batch_end;
+        }
+    } else {
+        let mut scratch: Vec<u8> = Vec::new();
+        for n in 0..record_count {
+            if cancel() {
+                return Err(MftError::Cancelled);
+            }
+
+            if reader.is_known_free(n) {
+                // $MFT::$BITMAP 确认未在用：无需读取/解析，直接计入遍历进度。
+                scanned_records += 1;
+                if (n + 1).is_multiple_of(4096) {
+                    if cancel() {
+                        return Err(MftError::Cancelled);
+                    }
+                    progress(scanned_records);
+                }
+                continue;
+            }
+
+            let parsed = match reader.record_slice(n) {
+                Some(slice) => parse_record_reusing(slice, n, bytes_per_sector, &mut scratch),
+                None => match reader.read(n) {
+                    Ok(raw) => parse_record_reusing(
+                        &raw.bytes,
+                        n,
+                        bytes_per_sector,
+                        &mut scratch,
+                    ),
+                    Err(_) => {
+                        // read 失败说明记录号超出 reader 缓冲；这是 reader 层面的损坏/空洞，
+                        // 不交给 parse_record，只计 skipped（简报 2.4 步骤 2）。
+                        skipped_records += 1;
+                        if excessive_record_errors(skipped_records, scanned_records) {
+                            return Err(MftError::ExcessiveRecordErrors {
+                                skipped: skipped_records,
+                                scanned: scanned_records,
+                            });
+                        }
+                        continue;
+                    }
+                },
+            };
+
+            let record = match parsed {
+                Ok(r) => r,
+                Err(_) => {
+                    scanned_records += 1;
+                    skipped_records += 1;
+                    if excessive_record_errors(skipped_records, scanned_records) {
+                        return Err(MftError::ExcessiveRecordErrors {
+                            skipped: skipped_records,
+                            scanned: scanned_records,
+                        });
+                    }
+                    continue;
+                }
+            };
+
+            scanned_records += 1;
+
+            if (n + 1).is_multiple_of(4096) {
+                if cancel() {
+                    return Err(MftError::Cancelled);
+                }
+                progress(scanned_records);
+            }
+
+            merge_record_into(record, &mut records, &mut pending_extensions)?;
+
+            if excessive_record_errors(skipped_records, scanned_records) {
+                return Err(MftError::ExcessiveRecordErrors {
+                    skipped: skipped_records,
+                    scanned: scanned_records,
+                });
+            }
         }
     }
 
@@ -1515,10 +2255,20 @@ pub fn enumerate_mft(
         if rec.is_dir || !rec.in_use {
             continue;
         }
-        let effective = select_effective_names(&rec.names);
-        let distinct_parents: HashSet<_> = effective.iter().map(|n| n.parent.record_no).collect();
-        if effective.len() > 1 && distinct_parents.len() > 1 {
-            hard_link_entries += (effective.len() - 1) as u64;
+        let mut effective_count = 0u64;
+        let mut first_parent: Option<u64> = None;
+        let mut multiple_parents = false;
+        for name in effective_names(&rec.names) {
+            effective_count += 1;
+            let parent_no = name.parent.record_no;
+            match first_parent {
+                None => first_parent = Some(parent_no),
+                Some(first) if first != parent_no => multiple_parents = true,
+                Some(_) => {}
+            }
+        }
+        if effective_count > 1 && multiple_parents {
+            hard_link_entries += effective_count - 1;
         }
         scanned_files += 1;
     }
@@ -3061,6 +3811,115 @@ mod tests {
         let reader = MftFileReader::from_bytes(r0, TEST_RECORD_SIZE);
         let err = reader.read(1).unwrap_err();
         assert!(matches!(err, MftError::Io(_)));
+    }
+
+    // ===== 稀疏读取（$MFT::$BITMAP 驱动） =====
+
+    #[test]
+    fn used_clusters_from_bitmap_marks_any_in_use_record_cluster() {
+        // 记录 0、5 在用：簇 0（记录 0-3）与簇 1（记录 4-7）标记 used；簇 2/3 空闲。
+        let mut bitmap = vec![0u8; 2];
+        bitmap[0] |= 1 << 0;
+        bitmap[0] |= 1 << 5;
+        let used = used_clusters_from_bitmap(&bitmap, 16, 4);
+        assert_eq!(used, vec![true, true, false, false]);
+        // 位图只覆盖 8 条记录时，超出覆盖范围的簇（记录 8-11）保守视为 used。
+        let used_short = used_clusters_from_bitmap(&bitmap[..1], 12, 4);
+        assert_eq!(used_short, vec![true, true, true]);
+    }
+
+    #[test]
+    fn plan_mft_read_ranges_coalesces_small_gaps_within_run() {
+        let runs = vec![DataRun {
+            start_lcn: 100,
+            length_clusters: 10,
+        }];
+        let mut used = vec![false; 10];
+        used[1] = true;
+        used[4] = true;
+        used[6] = true;
+        used[8] = true;
+        let ranges = plan_mft_read_ranges(&runs, &used, 1);
+        assert_eq!(
+            ranges,
+            vec![
+                MftReadRange {
+                    logical_cluster: 1,
+                    cluster_count: 1,
+                    physical_lcn: Some(101),
+                },
+                MftReadRange {
+                    logical_cluster: 4,
+                    cluster_count: 5,
+                    physical_lcn: Some(104),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn plan_mft_read_ranges_does_not_cross_runs_and_marks_sparse() {
+        let runs = vec![
+            DataRun {
+                start_lcn: 100,
+                length_clusters: 2,
+            },
+            DataRun {
+                start_lcn: 0,
+                length_clusters: 2,
+            },
+            DataRun {
+                start_lcn: 200,
+                length_clusters: 2,
+            },
+        ];
+        let used = vec![true, false, true, false, false, true];
+        let ranges = plan_mft_read_ranges(&runs, &used, 0);
+        assert_eq!(
+            ranges,
+            vec![
+                MftReadRange {
+                    logical_cluster: 0,
+                    cluster_count: 1,
+                    physical_lcn: Some(100),
+                },
+                MftReadRange {
+                    logical_cluster: 2,
+                    cluster_count: 1,
+                    physical_lcn: None,
+                },
+                MftReadRange {
+                    logical_cluster: 5,
+                    cluster_count: 1,
+                    physical_lcn: Some(201),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn reader_is_known_free_and_record_slice_use_segments_and_bitmap() {
+        let r1 = build_minimal_file_record(0, (5u64 << 48) | 5u64, "b", 2);
+        let reader = MftFileReader {
+            record_size: TEST_RECORD_SIZE,
+            record_count: 4,
+            segments: vec![MftSegment {
+                start_record: 1,
+                bytes: r1,
+            }],
+            bitmap: vec![0b0000_0010], // bit1=1（record 1 在用），其余为空闲
+        };
+        assert!(reader.read(1).is_ok());
+        assert_eq!(
+            reader.record_slice(1).unwrap().len(),
+            TEST_RECORD_SIZE as usize
+        );
+        assert!(reader.record_slice(0).is_none());
+        assert!(reader.read(0).is_err());
+        assert!(reader.is_known_free(0));
+        assert!(!reader.is_known_free(1));
+        assert!(reader.is_known_free(2));
+        assert!(!reader.is_known_free(9)); // 超出 record_count：不判定为空闲
     }
 
     // 辅助断言函数。

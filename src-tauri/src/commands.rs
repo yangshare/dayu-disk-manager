@@ -1336,7 +1336,14 @@ mod tests {
                 "禁止 shell:allow-execute: {s}"
             );
             assert!(!s.contains("shell:default"), "禁止 shell:default: {s}");
-            assert!(!s.contains("process:"), "禁止 process 类 permission: {s}");
+            // process 插件仅放行 updater 安装完成后重启自身所需的 allow-restart；
+            // 其余 process:* 权限（如 spawn / kill）一律禁止。
+            if s.contains("process:") {
+                assert_eq!(
+                    s, "process:allow-restart",
+                    "仅允许 process:allow-restart（updater 重启），禁止其它 process 类 permission: {s}"
+                );
+            }
         }
     }
 

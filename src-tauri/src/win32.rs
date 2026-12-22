@@ -249,7 +249,13 @@ pub struct VolumeHandle {
     /// T0 保留字段，T1 整合到完整接口后可能暴露。
     #[allow(dead_code)]
     fs_name: String,
+    /// 卷设备路径（如 `\\.\C:`），供并行读取时另开独立句柄。
+    device_path: String,
 }
+
+// 卷句柄是进程级内核对象，可跨线程移动使用（并行读取场景每个线程持有独立句柄）。
+#[cfg(windows)]
+unsafe impl Send for VolumeHandle {}
 
 #[cfg(windows)]
 impl Drop for VolumeHandle {
@@ -733,7 +739,45 @@ pub fn open_volume(drive_letter: char) -> Result<VolumeHandle, VolumeError> {
     }
     .map_err(|e| map_win32_error(e, "CreateFileW"))?;
 
-    Ok(VolumeHandle { handle, fs_name })
+    Ok(VolumeHandle {
+        handle,
+        fs_name,
+        device_path: path,
+    })
+}
+
+/// 为并行读取另开一个只读卷句柄（同设备路径、同共享模式）。
+///
+/// 卷级 `ReadFile` 依赖句柄内共享的文件指针，多个线程直接共用同一句柄会互相
+/// 抢位；每个读取线程需要自己的句柄。失败时调用方应回退单线程读取。
+#[cfg(windows)]
+impl VolumeHandle {
+    pub fn try_clone_for_io(&self) -> Result<VolumeHandle, VolumeError> {
+        use windows::core::PCWSTR;
+        use windows::Win32::Foundation::GENERIC_READ;
+        use windows::Win32::Storage::FileSystem::{
+            CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_CREATION_DISPOSITION, FILE_FLAGS_AND_ATTRIBUTES,
+            FILE_SHARE_DELETE, FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+        };
+        let wide = to_wide(&self.device_path);
+        let handle = unsafe {
+            CreateFileW(
+                PCWSTR(wide.as_ptr()),
+                GENERIC_READ.0,
+                FILE_SHARE_MODE(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0 | FILE_SHARE_DELETE.0),
+                None,
+                FILE_CREATION_DISPOSITION(OPEN_EXISTING.0),
+                FILE_FLAGS_AND_ATTRIBUTES(FILE_ATTRIBUTE_NORMAL.0),
+                None,
+            )
+        }
+        .map_err(|e| map_win32_error(e, "CreateFileW/clone_for_io"))?;
+        Ok(VolumeHandle {
+            handle,
+            fs_name: self.fs_name.clone(),
+            device_path: self.device_path.clone(),
+        })
+    }
 }
 
 #[cfg(windows)]
@@ -880,21 +924,26 @@ pub fn read_mft_record(
 /// 从已打开的卷句柄按字节偏移读取 `byte_count` 字节原始卷数据。
 ///
 /// `start_byte_offset` 为相对卷头的绝对字节偏移（= start_lcn * bytes_per_cluster）。
-/// 用 SetFilePointerEx 定位 + ReadFile 读取；分块读取累加至 byte_count。
+/// 分块大小取 4 MiB：卷级裸读的吞吐受单次 ReadFile 延迟影响明显，1 MiB 块在
+/// 实测中只有约 115 MiB/s，4 MiB 起可达设备上限（约 200 MiB/s）。
 #[cfg(windows)]
-const READ_VOLUME_CHUNK: usize = 1024 * 1024;
+const READ_VOLUME_CHUNK: usize = 4 * 1024 * 1024;
 
+/// 直接把 `out.len()` 字节读入调用方缓冲（SetFilePointerEx 定位 + 分块 ReadFile）。
+///
+/// 相比 [`read_volume_bytes_at`] 少一次中间缓冲分配与整体拷贝，适合读取大块
+/// `$MFT` 数据。
 #[cfg(windows)]
-pub fn read_volume_bytes_at(
+pub fn read_volume_bytes_into(
     vol: &VolumeHandle,
     start_byte_offset: u64,
-    byte_count: u64,
-) -> Result<Vec<u8>, VolumeError> {
+    out: &mut [u8],
+) -> Result<(), VolumeError> {
     use windows::Win32::Storage::FileSystem::FILE_BEGIN;
     use windows::Win32::Storage::FileSystem::{ReadFile, SetFilePointerEx};
 
-    if byte_count == 0 {
-        return Ok(Vec::new());
+    if out.is_empty() {
+        return Ok(());
     }
     if start_byte_offset > i64::MAX as u64 {
         return Err(VolumeError::InvalidVolumeData);
@@ -903,22 +952,14 @@ pub fn read_volume_bytes_at(
     unsafe { SetFilePointerEx(vol.handle, start_byte_offset as i64, None, FILE_BEGIN) }
         .map_err(|e| map_win32_error(e, "SetFilePointerEx"))?;
 
-    let byte_count = usize::try_from(byte_count).map_err(|_| VolumeError::InvalidVolumeData)?;
-    let mut out = Vec::new();
-    out.try_reserve_exact(byte_count)
-        .map_err(|_| VolumeError::Io {
-            code: 8, // ERROR_NOT_ENOUGH_MEMORY
-            operation: "read_volume_bytes_at/allocate",
-        })?;
-    let mut remaining = byte_count;
-    let mut buf = vec![0u8; READ_VOLUME_CHUNK];
-    while remaining > 0 {
-        let to_read = remaining.min(READ_VOLUME_CHUNK);
+    let mut offset = 0usize;
+    while offset < out.len() {
+        let to_read = (out.len() - offset).min(READ_VOLUME_CHUNK);
         let mut bytes_read: u32 = 0;
         unsafe {
             ReadFile(
                 vol.handle,
-                Some(&mut buf[..to_read]),
+                Some(&mut out[offset..offset + to_read]),
                 Some(&mut bytes_read as *mut u32),
                 None,
             )
@@ -927,13 +968,45 @@ pub fn read_volume_bytes_at(
         if bytes_read == 0 {
             return Err(VolumeError::Io {
                 code: 0,
-                operation: "read_volume_bytes_at/eof",
+                operation: "read_volume_bytes_into/eof",
             });
         }
-        out.extend_from_slice(&buf[..bytes_read as usize]);
-        remaining -= bytes_read as usize;
+        offset += bytes_read as usize;
     }
+    Ok(())
+}
+
+#[cfg(windows)]
+pub fn read_volume_bytes_at(
+    vol: &VolumeHandle,
+    start_byte_offset: u64,
+    byte_count: u64,
+) -> Result<Vec<u8>, VolumeError> {
+    if byte_count == 0 {
+        return Ok(Vec::new());
+    }
+    let byte_count = usize::try_from(byte_count).map_err(|_| VolumeError::InvalidVolumeData)?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(byte_count)
+        .map_err(|_| VolumeError::Io {
+            code: 8, // ERROR_NOT_ENOUGH_MEMORY
+            operation: "read_volume_bytes_at/allocate",
+        })?;
+    out.resize(byte_count, 0);
+    read_volume_bytes_into(vol, start_byte_offset, &mut out)?;
     Ok(out)
+}
+
+#[cfg(not(windows))]
+pub fn read_volume_bytes_into(
+    _vol: &VolumeHandle,
+    _start_byte_offset: u64,
+    _out: &mut [u8],
+) -> Result<(), VolumeError> {
+    Err(VolumeError::Io {
+        code: u32::MAX,
+        operation: "read_volume_bytes_into/not_windows",
+    })
 }
 
 #[cfg(not(windows))]
