@@ -241,7 +241,8 @@ export const useScanStore = defineStore('scan', () => {
           try {
             const restarted = await ipc.restartElevated()
             if (restarted) {
-              try { await appWindow?.close() } catch { /* 提权实例会继续工作 */ }
+              // 已确认提权重启：直接销毁旧窗口，绕过关闭确认弹窗。
+              try { await appWindow?.destroy() } catch { /* 提权实例会继续工作 */ }
               return
             }
           } catch {
