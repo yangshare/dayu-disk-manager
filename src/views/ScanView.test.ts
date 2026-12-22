@@ -18,6 +18,7 @@ const mocks = vi.hoisted(() => ({
   cancelScan: vi.fn(),
   onScanProgress: vi.fn(),
   onScanInvalidated: vi.fn(),
+  onScanPatched: vi.fn(),
   push: vi.fn(),
 }))
 
@@ -37,6 +38,7 @@ vi.mock('../ipc/invoke', () => ({
 vi.mock('../ipc/events', () => ({
   onScanProgress: mocks.onScanProgress,
   onScanInvalidated: mocks.onScanInvalidated,
+  onScanPatched: mocks.onScanPatched,
 }))
 
 vi.mock('vue-router', () => ({
@@ -134,6 +136,7 @@ beforeEach(async () => {
     invalidationHandler = handler
     return vi.fn()
   })
+  mocks.onScanPatched.mockReset().mockResolvedValue(vi.fn())
   mocks.push.mockReset()
   invalidationHandler = null
   vi.stubGlobal('confirm', vi.fn(() => true))

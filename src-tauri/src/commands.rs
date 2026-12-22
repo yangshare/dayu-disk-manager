@@ -57,6 +57,56 @@ where
     let _ = emit_fn(&outcome.reason, auto_rescan);
 }
 
+/// 迁移成功后尝试对当前扫描快照做局部补丁（不重扫）并构造 `dayu://scan-patched`
+/// 事件载荷。
+///
+/// 仅当 current_scan 存在、Arc 独占（无并发分页请求持有）且源节点仍在树中时
+/// 成功；返回时写锁已释放。任一条件不满足返回 `None`，调用方走现有整树失效兜底。
+fn patch_current_scan(
+    state: &AppState,
+    migration: &Migration,
+    link_valid: bool,
+) -> Option<ScanPatchedEvent> {
+    let mut guard = state.current_scan.write().unwrap();
+    let slot = guard.as_mut()?;
+    let store = Arc::get_mut(slot)?;
+    let patch = store.apply_migration_patch(migration, link_valid)?;
+    Some(ScanPatchedEvent {
+        scan_id: store.scan_id().to_string(),
+        roots: store.roots(),
+        updated_nodes: patch.updated_nodes,
+        recommended: store.recommended(),
+        removed_prefix: patch.removed_prefix,
+    })
+}
+
+/// 迁移成功后的扫描快照处理：优先局部补丁，补丁不可用才退回整树失效。
+///
+/// `source_changed=false` 或非成功 reason 且补丁未命中时按需调用
+/// `fallback_invalidate`；返回 `Some(event)` 表示应 emit `dayu://scan-patched`。
+fn migrate_scan_update<P, I>(
+    outcome: &OperationOutcome,
+    migration: &Migration,
+    link_valid: bool,
+    mut try_patch: P,
+    mut fallback_invalidate: I,
+) -> Option<ScanPatchedEvent>
+where
+    P: FnMut(&Migration, bool) -> Option<ScanPatchedEvent>,
+    I: FnMut(&OperationOutcome),
+{
+    if !outcome.source_changed {
+        return None;
+    }
+    if outcome.reason == "migrated" {
+        if let Some(event) = try_patch(migration, link_valid) {
+            return Some(event);
+        }
+    }
+    fallback_invalidate(outcome);
+    None
+}
+
 /// 把 migrator 返回的 Result<_, (AppError, OperationOutcome)> 转 AppError，
 /// 失败时若 outcome.source_changed=true 同步触发扫描树失效。
 ///
@@ -434,8 +484,15 @@ pub async fn start_migrate(
 
     match task_result {
         Ok(Ok((migration, outcome))) => {
-            if outcome.source_changed {
-                invalidate_scan_tree(&app, &state, &outcome);
+            let link_valid = crate::junction::verify(Path::new(&migration.source));
+            if let Some(event) = migrate_scan_update(
+                &outcome,
+                &migration,
+                link_valid,
+                |m, valid| patch_current_scan(&state, m, valid),
+                |o| invalidate_scan_tree(&app, &state, o),
+            ) {
+                let _ = app.emit("dayu://scan-patched", event);
             }
             Ok(migration)
         }
@@ -1376,6 +1433,154 @@ mod tests {
         ))
     }
 
+    fn sample_node(
+        path: &str,
+        display_name: &str,
+        depth: u32,
+        size_bytes: u64,
+        file_count: u64,
+        dir_count: u64,
+        child_count: u32,
+    ) -> TreeNode {
+        TreeNode {
+            path: path.into(),
+            display_name: display_name.into(),
+            size_bytes,
+            linked_target_size_bytes: None,
+            file_count,
+            dir_count,
+            depth,
+            is_reparse: false,
+            reparse_tag: None,
+            is_junction: false,
+            access_state: AccessState::Unknown,
+            matched_preset: None,
+            category: None,
+            auto_migrate: false,
+            scan_status: None,
+            migration_id: None,
+            child_count,
+            filtered_child_count: 0,
+        }
+    }
+
+    /// 构造含 C:\A\S（含后代 Deep）的 TreeStore，供迁移补丁接线测试使用。
+    fn populated_store(scan_id: &str) -> Arc<TreeStore> {
+        let summary = RootFileSummary {
+            direct_file_size_bytes: 0,
+            direct_file_count: 0,
+            system_metadata_size_bytes: None,
+            total_known_size_bytes: 0,
+            incomplete: false,
+        };
+        let mut nodes = HashMap::new();
+        nodes.insert(
+            r"c:\a".to_string(),
+            sample_node(r"C:\A", "A", 1, 1000, 10, 4, 2),
+        );
+        let mut source = sample_node(r"C:\A\S", "S", 2, 600, 6, 2, 1);
+        source.matched_preset = Some("p1".into());
+        nodes.insert(r"c:\a\s".to_string(), source);
+        nodes.insert(
+            r"c:\a\s\deep".to_string(),
+            sample_node(r"C:\A\S\Deep", "Deep", 3, 100, 0, 1, 0),
+        );
+        nodes.insert(
+            r"c:\a\b".to_string(),
+            sample_node(r"C:\A\B", "B", 2, 400, 4, 1, 0),
+        );
+        let mut children = HashMap::new();
+        children.insert("c:".to_string(), vec![r"c:\a".to_string()]);
+        children.insert(
+            r"c:\a".to_string(),
+            vec![r"c:\a\s".to_string(), r"c:\a\b".to_string()],
+        );
+        children.insert(r"c:\a\s".to_string(), vec![r"c:\a\s\deep".to_string()]);
+        let mut parent = HashMap::new();
+        parent.insert(r"c:\a".to_string(), "c:".to_string());
+        parent.insert(r"c:\a\s".to_string(), r"c:\a".to_string());
+        parent.insert(r"c:\a\s\deep".to_string(), r"c:\a\s".to_string());
+        parent.insert(r"c:\a\b".to_string(), r"c:\a".to_string());
+        Arc::new(TreeStore::from_parts(
+            scan_id.into(),
+            ScanSource::Mft,
+            summary,
+            nodes,
+            children,
+            parent,
+            vec![r"c:\a".to_string()],
+            0,
+            vec![r"c:\a\s".to_string()],
+        ))
+    }
+
+    fn migration_for_source(id: &str, source: &str) -> Migration {
+        Migration {
+            id: id.into(),
+            schema_version: 1,
+            source: source.into(),
+            target: format!(r"D:\Migrated\custom\{id}\data"),
+            old_path: String::new(),
+            preset: None,
+            created_at: "2026-07-20T00:00:00Z".into(),
+            status: MigrationStatus::Active,
+            source_volume_serial: "C".into(),
+            target_volume_serial: "D".into(),
+            recycle_bin_ref: String::new(),
+            pending_cleanup: None,
+        }
+    }
+
+    #[test]
+    fn patch_current_scan_updates_snapshot_in_place_and_builds_event() {
+        let state = temp_app_state(Arc::new(MockScanEngine::needs_elevation()));
+        *state.current_scan.write().unwrap() = Some(populated_store("scan-1"));
+        let mig = migration_for_source("m1", r"C:\A\S");
+
+        let event = patch_current_scan(&state, &mig, true).expect("补丁应命中");
+
+        assert_eq!(event.scan_id, "scan-1");
+        assert_eq!(event.removed_prefix, r"C:\A\S");
+        assert_eq!(event.roots.len(), 1);
+        assert_eq!(event.roots[0].size_bytes, 400);
+        assert_eq!(
+            event.roots[0].scan_status,
+            Some(ScanItemStatus::ContainsMigrated)
+        );
+        assert_eq!(event.updated_nodes.len(), 2);
+        assert!(event.recommended.is_empty());
+
+        let guard = state.current_scan.read().unwrap();
+        let store = guard.as_ref().unwrap();
+        assert_eq!(
+            store.scan_id(),
+            "scan-1",
+            "scan id 保持不变，前端缓存继续有效"
+        );
+        let source = store.node(r"C:\A\S").unwrap();
+        assert_eq!(source.scan_status, Some(ScanItemStatus::Migrated));
+        assert_eq!(source.linked_target_size_bytes, Some(600));
+        assert!(store.node(r"C:\A\S\Deep").is_none());
+    }
+
+    #[test]
+    fn patch_current_scan_falls_back_when_missing_or_busy() {
+        let state = temp_app_state(Arc::new(MockScanEngine::needs_elevation()));
+        *state.current_scan.write().unwrap() = Some(populated_store("scan-1"));
+
+        let missing = migration_for_source("m1", r"C:\NotInTree");
+        assert!(patch_current_scan(&state, &missing, true).is_none());
+
+        let mig = migration_for_source("m1", r"C:\A\S");
+        let held = state.current_scan.read().unwrap().clone().unwrap();
+        assert!(
+            patch_current_scan(&state, &mig, true).is_none(),
+            "Arc 被并发读取持有时应退回失效兜底"
+        );
+        drop(held);
+        assert!(patch_current_scan(&state, &mig, true).is_some());
+    }
+
     /// 1. 发布 ScanSource::Mft 合成 store，调失效，断言 current_scan 变 None + auto_rescan=true。
     #[test]
     fn invalidate_clears_published_mft_store_and_auto_rescans() {
@@ -1492,21 +1697,53 @@ mod tests {
         assert!(*emitted.lock().unwrap(), "emit_fn 应被调用过");
     }
 
-    /// 5. start_migrate 成功路径（source_changed=true）应触发失效。
-    ///    通过 apply_outcome 纯函数验证命令接线语义。
+    /// 5. start_migrate 成功路径优先局部补丁；补丁可用时不触发整树失效。
     #[test]
-    fn start_migrate_success_invalidates_tree() {
+    fn start_migrate_success_prefers_local_patch() {
         let outcome = OperationOutcome::changed("migrated");
-        let called = Arc::new(Mutex::new(false));
-        let called_c = called.clone();
-        apply_outcome(&outcome, move |_o| {
-            *called_c.lock().unwrap() = true;
-        });
-        assert!(
-            *called.lock().unwrap(),
-            "成功路径 source_changed=true 必须触发失效"
+        let mig = migration_for_source("m1", r"C:\A\S");
+        let invalidated = Arc::new(Mutex::new(false));
+        let invalidated_c = invalidated.clone();
+        let event = migrate_scan_update(
+            &outcome,
+            &mig,
+            true,
+            |_m, valid| {
+                assert!(valid);
+                Some(ScanPatchedEvent {
+                    scan_id: "scan-1".into(),
+                    roots: Vec::new(),
+                    updated_nodes: Vec::new(),
+                    recommended: Vec::new(),
+                    removed_prefix: r"C:\A\S".into(),
+                })
+            },
+            move |_o| {
+                *invalidated_c.lock().unwrap() = true;
+            },
         );
-        assert_eq!(outcome.reason, "migrated");
+        assert!(event.is_some(), "补丁命中应返回待 emit 的事件");
+        assert!(!*invalidated.lock().unwrap(), "补丁命中不应整树失效");
+    }
+
+    /// 5b. 补丁不可用时，source_changed=true 的迁移成功必须退回整树失效。
+    #[test]
+    fn start_migrate_success_falls_back_to_invalidation() {
+        let outcome = OperationOutcome::changed("migrated");
+        let mig = migration_for_source("m1", r"C:\A\S");
+        let invalidated = Arc::new(Mutex::new(false));
+        let invalidated_c = invalidated.clone();
+        let event = migrate_scan_update(
+            &outcome,
+            &mig,
+            true,
+            |_m, _valid| None,
+            move |_o| {
+                *invalidated_c.lock().unwrap() = true;
+            },
+        );
+        assert!(event.is_none());
+        assert!(*invalidated.lock().unwrap(), "补丁不可用必须退回整树失效");
     }
 
     /// 6. start_migrate 失败但完全回滚（source_changed=false）不应触发失效。

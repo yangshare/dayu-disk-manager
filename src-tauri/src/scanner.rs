@@ -1351,6 +1351,152 @@ impl TreeStore {
         }
         Ok(levels)
     }
+
+    /// 迁移成功后的局部补丁：把 `migration.source` 节点改为已迁移 junction，
+    /// 删除其可见后代，并同步祖先聚合、状态传播、推荐列表与兄弟排序。
+    ///
+    /// 结果与重新做一次全量扫描对源目录的视图一致：源节点变成无子节点的
+    /// reparse junction（size=0、file_count=0、dir_count=1、scan_status 按迁移
+    /// 记录与链接有效性标注），祖先减掉旧子树并传播 `ContainsMigrated`。
+    ///
+    /// 返回 `None` 表示源节点不在当前快照中（快照过期/源未显示/无扫描），
+    /// 调用方应退回整树失效流程。
+    pub fn apply_migration_patch(
+        &mut self,
+        migration: &Migration,
+        link_valid: bool,
+    ) -> Option<MigrationPatch> {
+        let source_norm = normalize(&migration.source);
+        if source_norm.is_empty() {
+            return None;
+        }
+        let old = self.nodes.get(&source_norm)?.clone();
+
+        // 1. 收集并删除源节点的所有可见后代（保留源节点本身）。
+        let mut descendants: Vec<String> = Vec::new();
+        let mut descendant_set: HashSet<String> = HashSet::new();
+        let mut stack: Vec<String> = self.children.get(&source_norm).cloned().unwrap_or_default();
+        while let Some(path) = stack.pop() {
+            if !descendant_set.insert(path.clone()) {
+                continue;
+            }
+            if let Some(kids) = self.children.get(&path) {
+                stack.extend(kids.iter().cloned());
+            }
+            descendants.push(path);
+        }
+        for path in &descendants {
+            self.nodes.remove(path);
+            self.parent.remove(path);
+            self.children.remove(path);
+        }
+        self.children.remove(&source_norm);
+        self.recommended
+            .retain(|path| path != &source_norm && !descendant_set.contains(path));
+
+        // 2. 更新源节点为已迁移 junction 的形态。
+        let old_size = old.size_bytes;
+        let old_file_count = old.file_count;
+        let old_dir_count = old.dir_count;
+        let status = migration_scan_status(migration, link_valid);
+        let migrated_node = TreeNode {
+            size_bytes: 0,
+            linked_target_size_bytes: link_valid.then_some(old_size),
+            file_count: 0,
+            dir_count: 1,
+            is_reparse: true,
+            reparse_tag: Some(crate::mft::IO_REPARSE_TAG_MOUNT_POINT),
+            is_junction: true,
+            scan_status: Some(status),
+            migration_id: Some(migration.id.clone()),
+            child_count: 0,
+            filtered_child_count: 0,
+            ..old.clone()
+        };
+        self.nodes.insert(source_norm.clone(), migrated_node);
+
+        // 3. 祖先聚合：减掉源节点旧子树（源节点自身仍占 1 个目录）。
+        let mut updated_paths: Vec<String> = vec![source_norm.clone()];
+        let mut current = source_norm.clone();
+        while let Some(parent_norm) = self.parent.get(&current).cloned() {
+            if parent_norm == current {
+                break;
+            }
+            if let Some(parent_node) = self.nodes.get_mut(&parent_norm) {
+                parent_node.size_bytes = parent_node.size_bytes.saturating_sub(old_size);
+                parent_node.file_count = parent_node.file_count.saturating_sub(old_file_count);
+                parent_node.dir_count = parent_node
+                    .dir_count
+                    .saturating_sub(old_dir_count.saturating_sub(1));
+                match parent_node.scan_status {
+                    None | Some(ScanItemStatus::ContainsLink) => {
+                        parent_node.scan_status = Some(ScanItemStatus::ContainsMigrated);
+                    }
+                    Some(_) => {}
+                }
+                updated_paths.push(parent_norm.clone());
+            }
+            current = parent_norm;
+        }
+
+        // 4. 推荐列表：状态变为非空的候选剔除。
+        let nodes = &self.nodes;
+        self.recommended.retain(|path| {
+            nodes
+                .get(path)
+                .is_some_and(|node| node.scan_status.is_none())
+        });
+
+        // 5. 受影响父层的兄弟顺序按 (size 降序, 规范化 path 升序) 重排，
+        //    与 materialize 的排序规则一致。
+        let mut affected_parents: HashSet<String> = HashSet::new();
+        for path in &updated_paths {
+            if let Some(parent) = self.parent.get(path) {
+                affected_parents.insert(parent.clone());
+            }
+        }
+        for parent in affected_parents {
+            let Some(kids) = self.children.get(&parent).cloned() else {
+                continue;
+            };
+            let mut sorted = kids;
+            sorted.sort_by(|a, b| {
+                let size_a = self.nodes.get(a).map(|n| n.size_bytes).unwrap_or(0);
+                let size_b = self.nodes.get(b).map(|n| n.size_bytes).unwrap_or(0);
+                size_b.cmp(&size_a).then_with(|| a.cmp(b))
+            });
+            self.children.insert(parent, sorted);
+        }
+        let root_norm = normalize(r"c:\");
+        if let Some(kids) = self.children.get(&root_norm).cloned() {
+            let mut roots: Vec<String> = kids
+                .into_iter()
+                .filter(|path| self.nodes.contains_key(path))
+                .collect();
+            roots.sort_by(|a, b| {
+                let size_a = self.nodes.get(a).map(|n| n.size_bytes).unwrap_or(0);
+                let size_b = self.nodes.get(b).map(|n| n.size_bytes).unwrap_or(0);
+                size_b.cmp(&size_a).then_with(|| a.cmp(b))
+            });
+            self.roots = roots;
+        }
+
+        let updated_nodes = updated_paths
+            .iter()
+            .filter_map(|path| self.nodes.get(path).cloned())
+            .collect();
+        Some(MigrationPatch {
+            updated_nodes,
+            removed_prefix: old.path,
+        })
+    }
+}
+
+/// `TreeStore::apply_migration_patch` 的产物：需要回传给前端的更新节点与清理前缀。
+#[derive(Debug, Clone)]
+pub struct MigrationPatch {
+    pub updated_nodes: Vec<TreeNode>,
+    pub removed_prefix: String,
 }
 
 // ===== Materialize =====
@@ -3897,6 +4043,177 @@ mod tests {
             let page1 = store.children_page(r"C:\", 0, 0);
             assert_eq!(page1.items.len(), 1);
             assert_eq!(page1.total, 3, "total 不受 limit clamp 影响");
+        }
+
+        // ===== 迁移局部补丁 =====
+
+        fn migration(id: &str, source: &str, status: MigrationStatus) -> Migration {
+            Migration {
+                id: id.into(),
+                schema_version: 1,
+                source: source.into(),
+                target: format!(r"D:\Migrated\custom\{id}\data"),
+                old_path: String::new(),
+                preset: None,
+                created_at: "2026-07-20T00:00:00Z".into(),
+                status,
+                source_volume_serial: "C".into(),
+                target_volume_serial: "D".into(),
+                recycle_bin_ref: String::new(),
+                pending_cleanup: None,
+            }
+        }
+
+        fn migration_fixture_store() -> TreeStore {
+            // C:\A (1000, 10 files, 4 dirs) -> S (600, 6 files, 2 dirs) -> Deep (100)
+            //                                   -> B (400, 4 files, 1 dir)
+            // C:\X (500, 5 files, 1 dir)
+            let mut a = vnode(10, r"C:\A", 1, 1000);
+            a.subtree_file_count = 10;
+            a.subtree_dir_count = 4;
+            a.matched_preset = Some("p1".into());
+            let mut s = vnode(11, r"C:\A\S", 2, 600);
+            s.subtree_file_count = 6;
+            s.subtree_dir_count = 2;
+            s.matched_preset = Some("p1".into());
+            let mut deep = vnode(12, r"C:\A\S\Deep", 3, 100);
+            deep.subtree_dir_count = 1;
+            let mut hidden = vnode(15, r"C:\A\S\Hidden", 3, 50);
+            hidden.visible = false;
+            let mut b = vnode(13, r"C:\A\B", 2, 400);
+            b.subtree_file_count = 4;
+            let mut x = vnode(14, r"C:\X", 1, 500);
+            x.subtree_file_count = 5;
+            x.matched_preset = Some("p1".into());
+            let g = graph(
+                vec![a, s, deep, hidden, b, x],
+                &[(5, 10), (5, 14), (10, 11), (11, 12), (11, 15), (10, 13)],
+            );
+            let store = materialize(&g, empty_summary(), ScanSource::Mft, "s1".into());
+            assert_eq!(
+                store.node(r"C:\A\S").unwrap().filtered_child_count,
+                1,
+                "前置：S 含 1 个过滤子目录"
+            );
+            store
+        }
+
+        #[test]
+        fn migration_patch_removes_descendants_and_updates_ancestors() {
+            let mut store = migration_fixture_store();
+            let mig = migration("m1", r"C:\A\S", MigrationStatus::Active);
+            let patch = store.apply_migration_patch(&mig, true).expect("补丁应命中");
+
+            assert_eq!(patch.removed_prefix, r"C:\A\S");
+            let updated: Vec<&str> = patch
+                .updated_nodes
+                .iter()
+                .map(|node| node.path.as_str())
+                .collect();
+            assert_eq!(updated, vec![r"C:\A\S", r"C:\A"]);
+
+            let s = store.node(r"C:\A\S").unwrap();
+            assert_eq!(s.size_bytes, 0);
+            assert_eq!(s.linked_target_size_bytes, Some(600));
+            assert_eq!(s.file_count, 0);
+            assert_eq!(s.dir_count, 1);
+            assert!(s.is_reparse);
+            assert_eq!(s.reparse_tag, Some(0xA0000003));
+            assert!(s.is_junction);
+            assert_eq!(s.scan_status, Some(ScanItemStatus::Migrated));
+            assert_eq!(s.migration_id.as_deref(), Some("m1"));
+            assert_eq!(s.child_count, 0);
+            assert_eq!(s.filtered_child_count, 0);
+            assert!(store.node(r"C:\A\S\Deep").is_none(), "后代节点应删除");
+            assert!(store.node(r"C:\A\S\Hidden").is_none(), "隐藏后代应删除");
+            assert_eq!(store.children_page(r"C:\A\S", 0, 10).total, 0);
+
+            let a = store.node(r"C:\A").unwrap();
+            assert_eq!(a.size_bytes, 400);
+            assert_eq!(a.file_count, 4);
+            assert_eq!(a.dir_count, 3, "旧子树 2 个目录换为 S 自身 1 个");
+            assert_eq!(a.scan_status, Some(ScanItemStatus::ContainsMigrated));
+            let a_children: Vec<String> = store
+                .children_page(r"C:\A", 0, 10)
+                .items
+                .into_iter()
+                .map(|node| node.path)
+                .collect();
+            assert_eq!(
+                a_children,
+                vec![r"C:\A\B".to_string(), r"C:\A\S".to_string()],
+                "S 归零后应重排到 B 之后"
+            );
+
+            let roots: Vec<String> = store.roots().into_iter().map(|node| node.path).collect();
+            assert_eq!(
+                roots,
+                vec![r"C:\X".to_string(), r"C:\A".to_string()],
+                "A 减为 400 后应重排到 X(500) 之后"
+            );
+            assert_eq!(
+                store.node(r"C:\X").unwrap().scan_status,
+                None,
+                "无关节点不变"
+            );
+            let recommended: Vec<String> = store
+                .recommended()
+                .into_iter()
+                .map(|node| node.path)
+                .collect();
+            assert_eq!(
+                recommended,
+                vec![r"C:\X".to_string()],
+                "已迁移节点与新带状态的祖先都移出推荐"
+            );
+        }
+
+        #[test]
+        fn migration_patch_maps_pending_and_broken_status() {
+            let mig = migration("m1", r"C:\A\S", MigrationStatus::OldPendingDelete);
+            let mut store = migration_fixture_store();
+            store.apply_migration_patch(&mig, true).expect("补丁应命中");
+            let s = store.node(r"C:\A\S").unwrap();
+            assert_eq!(s.scan_status, Some(ScanItemStatus::MigrationPending));
+            assert_eq!(s.linked_target_size_bytes, Some(600));
+
+            let active = migration("m1", r"C:\A\S", MigrationStatus::Active);
+            let mut store = migration_fixture_store();
+            store
+                .apply_migration_patch(&active, false)
+                .expect("补丁应命中");
+            let s = store.node(r"C:\A\S").unwrap();
+            assert_eq!(s.scan_status, Some(ScanItemStatus::LinkBroken));
+            assert_eq!(s.linked_target_size_bytes, None);
+        }
+
+        #[test]
+        fn migration_patch_missing_source_returns_none_without_mutation() {
+            let mut store = migration_fixture_store();
+            let before = store.roots();
+            let mig = migration("m1", r"C:\NotVisible", MigrationStatus::Active);
+            assert!(store.apply_migration_patch(&mig, true).is_none());
+            assert_eq!(store.roots().len(), before.len());
+            assert!(store.node(r"C:\A\S").is_some());
+        }
+
+        #[test]
+        fn migration_patch_preserves_exact_and_existing_link_parent_status() {
+            let mut parent = vnode(20, r"C:\A", 1, 300);
+            parent.scan_status = Some(ScanItemStatus::ExistingLink);
+            parent.subtree_dir_count = 2;
+            let mut s = vnode(21, r"C:\A\S", 2, 100);
+            s.subtree_dir_count = 1;
+            let g = graph(vec![parent, s], &[(5, 20), (20, 21)]);
+            let mut store = materialize(&g, empty_summary(), ScanSource::Mft, "s1".into());
+            let mig = migration("m1", r"C:\A\S", MigrationStatus::Active);
+            store.apply_migration_patch(&mig, true).expect("补丁应命中");
+            assert_eq!(
+                store.node(r"C:\A").unwrap().scan_status,
+                Some(ScanItemStatus::ExistingLink),
+                "ExistingLink 精确状态不被 ContainsMigrated 覆盖"
+            );
+            assert_eq!(store.node(r"C:\A").unwrap().size_bytes, 200);
         }
     }
 

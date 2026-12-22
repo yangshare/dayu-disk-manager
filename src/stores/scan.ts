@@ -4,9 +4,9 @@ import { isTauri } from '@tauri-apps/api/core'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import type { UnlistenFn } from '@tauri-apps/api/event'
 import { ipc } from '../ipc/invoke'
-import { onScanInvalidated, onScanProgress } from '../ipc/events'
+import { onScanInvalidated, onScanPatched, onScanProgress } from '../ipc/events'
 import type {
-  FastScanFailure, RootFileSummary, ScanInvalidatedEvent, ScanMode,
+  FastScanFailure, RootFileSummary, ScanInvalidatedEvent, ScanMode, ScanPatchedEvent,
   ScanProgressEvent, ScanSnapshot, ScanSource, TreeNode, ChildPage,
 } from '../ipc/types'
 import { isStaleScanError } from '../ipc/types'
@@ -76,6 +76,7 @@ export const useScanStore = defineStore('scan', () => {
   const pageRequests = new Map<string, Promise<ChildPage | null>>()
   let progressUnlisten: UnlistenFn | undefined
   let invalidatedUnlisten: UnlistenFn | undefined
+  let patchedUnlisten: UnlistenFn | undefined
 
   function clearSnapshot() {
     roots.value = []
@@ -128,6 +129,46 @@ export const useScanStore = defineStore('scan', () => {
     if (!wasLoading) scheduleAutoRescan()
   }
 
+  function isPathAtOrUnder(path: string, prefix: string): boolean {
+    const normalizedPath = path.toLowerCase()
+    const normalizedPrefix = prefix.toLowerCase()
+    return normalizedPath === normalizedPrefix
+      || normalizedPath.startsWith(`${normalizedPrefix}\\`)
+  }
+
+  function handlePatched(event: ScanPatchedEvent) {
+    const id = scanId.value
+    // 后台重扫/已失效/旧快照的补丁事件一律忽略，避免污染新快照或复活旧树。
+    if (!id || loading.value || invalidated.value || event.scanId !== id) return
+    const updates = new Map(
+      event.updatedNodes.map((updated) => [updated.path.toLowerCase(), updated]),
+    )
+    roots.value = event.roots
+    recommended.value = event.recommended
+    const nextPages: Record<string, ChildPage> = {}
+    for (const [parentPath, page] of Object.entries(pages.value)) {
+      if (isPathAtOrUnder(parentPath, event.removedPrefix)) continue
+      nextPages[parentPath] = {
+        ...page,
+        items: page.items.map((item) => updates.get(item.path.toLowerCase()) ?? item),
+      }
+    }
+    pages.value = nextPages
+    const nextExpandedKeys = new Set<string>()
+    for (const key of expandedKeys.value) {
+      if (!isPathAtOrUnder(key, event.removedPrefix)) nextExpandedKeys.add(key)
+    }
+    expandedKeys.value = nextExpandedKeys
+    const nextExpanded = new Map(expanded.value)
+    for (const key of [...nextExpanded.keys()]) {
+      if (isPathAtOrUnder(key, event.removedPrefix)) nextExpanded.delete(key)
+    }
+    expanded.value = nextExpanded
+    if (highlightedPath.value && isPathAtOrUnder(highlightedPath.value, event.removedPrefix)) {
+      highlightedPath.value = null
+    }
+  }
+
   function scheduleAutoRescan() {
     if (autoRescanScheduled.value) return
     autoRescanScheduled.value = true
@@ -154,6 +195,14 @@ export const useScanStore = defineStore('scan', () => {
       const listener = (onScanInvalidated as unknown as ((cb: (event: ScanInvalidatedEvent) => void) => Promise<UnlistenFn>) | undefined)
       if (typeof listener === 'function') {
         invalidatedUnlisten = await listener(handleInvalidated)
+      }
+    } catch {
+      // The browser preview does not expose Tauri events; snapshots remain usable.
+    }
+    try {
+      const listener = (onScanPatched as unknown as ((cb: (event: ScanPatchedEvent) => void) => Promise<UnlistenFn>) | undefined)
+      if (typeof listener === 'function') {
+        patchedUnlisten = await listener(handlePatched)
       }
     } catch {
       // The browser preview does not expose Tauri events; snapshots remain usable.
@@ -358,8 +407,10 @@ export const useScanStore = defineStore('scan', () => {
   onScopeDispose(() => {
     progressUnlisten?.()
     invalidatedUnlisten?.()
+    patchedUnlisten?.()
     progressUnlisten = undefined
     invalidatedUnlisten = undefined
+    patchedUnlisten = undefined
     pageRequests.clear()
   })
 
