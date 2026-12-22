@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, State};
+use tauri_plugin_window_state::{AppHandleExt, StateFlags};
 
 /// 在单个 write lock 内原子失效当前扫描树。
 ///
@@ -665,7 +666,11 @@ pub fn get_recovery_advice(state: State<AppState>) -> AppResult<Vec<(String, Str
 }
 
 #[tauri::command]
-pub async fn restart_elevated(_state: State<'_, AppState>) -> AppResult<bool> {
+pub async fn restart_elevated(app: AppHandle, _state: State<'_, AppState>) -> AppResult<bool> {
+    // 新进程启动时会读取窗口状态文件；必须在启动提权实例前落盘，否则恢复的是上一次的状态。
+    if let Err(e) = app.save_window_state(StateFlags::all()) {
+        log::warn!("提权重启前保存窗口状态失败: {e}");
+    }
     restart_elevated_impl(crate::win32::request_elevation).await
 }
 

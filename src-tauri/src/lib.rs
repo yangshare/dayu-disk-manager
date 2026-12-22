@@ -21,7 +21,9 @@ use app_state::AppState;
 use std::sync::{Arc, Mutex, RwLock};
 
 use crate::scanner::RealScanEngine;
+use tauri::Manager;
 use tauri_plugin_log::{RotationStrategy, Target, TargetKind, TimezoneStrategy};
+use tauri_plugin_window_state::{AppHandleExt, StateFlags};
 
 /// 纯函数：判断启动参数是否包含 --elevated-scan 意图。
 pub fn is_elevated_scan_start(args: &[impl AsRef<str>]) -> bool {
@@ -64,6 +66,15 @@ pub fn run() {
 
     tauri::Builder::default()
         .manage(state)
+        // 提权重启会关闭旧窗口并启动新进程；持久化窗口尺寸/最大化状态，让新进程恢复原样。
+        .plugin(tauri_plugin_window_state::Builder::default().build())
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { .. } = event {
+                if let Err(e) = window.app_handle().save_window_state(StateFlags::all()) {
+                    log::warn!("[dayu] 关闭窗口时保存窗口状态失败: {e}");
+                }
+            }
+        })
         .plugin(
             tauri_plugin_log::Builder::new()
                 .clear_targets()
