@@ -103,6 +103,7 @@ pub fn run() {
             commands::scan_drive,
             commands::expand_node,
             commands::reveal_node,
+            commands::open_directory,
             commands::list_recommended,
             commands::cancel_scan,
             commands::precheck_migrate,
