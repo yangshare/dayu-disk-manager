@@ -10,6 +10,7 @@ export const ipc = {
     invoke<ChildPage>('expand_node', { scanId, path, offset, limit }),
   revealNode: (scanId: string, path: string, limit: number) =>
     invoke<RevealLevel[]>('reveal_node', { scanId, path, limit }),
+  openDirectory: (path: string) => invoke<void>('open_directory', { path }),
   listRecommended: (scanId: string) => invoke<TreeNode[]>('list_recommended', { scanId }),
   restartElevated: () => invoke<boolean>('restart_elevated'),
   takeStartupScanIntent: () => invoke<boolean>('take_startup_scan_intent'),
