@@ -1,0 +1,774 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>大禹磁盘管理器 · 宣传片 Stage</title>
+<style>
+  :root {
+    --accent: #147ef5;
+    --accent-dark: #0c68d7;
+    --cyan: #38c6e8;
+    --amber: #f5b335;
+    --red: #ff5a4f;
+    --ink: #0b1a30;
+    --gray: #5b6b83;
+    --gray-2: #8796ab;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { width: 1920px; height: 1080px; overflow: hidden; background: #05080f; }
+  body {
+    font-family: "Noto Sans SC", "Microsoft YaHei", "Segoe UI", sans-serif;
+    color: #fff;
+    -webkit-font-smoothing: antialiased;
+  }
+  #stage { position: relative; width: 1920px; height: 1080px; overflow: hidden; background: #05080f; }
+  .scene { position: absolute; inset: 0; opacity: 0; will-change: transform, opacity; }
+  .num { font-family: "Bahnschrift", "Segoe UI", sans-serif; }
+  .mono { font-family: "Cascadia Mono", "Consolas", monospace; }
+
+  /* ---------- backgrounds ---------- */
+  .bg { position: absolute; inset: 0; overflow: hidden; }
+  .dark-bg {
+    background:
+      radial-gradient(1100px 760px at 72% 18%, rgba(24, 92, 190, .34), transparent 62%),
+      radial-gradient(900px 700px at 12% 88%, rgba(18, 120, 150, .22), transparent 60%),
+      linear-gradient(160deg, #081326 0%, #060e1c 48%, #040912 100%);
+  }
+  .dark-bg .grid {
+    position: absolute; inset: 0; opacity: .5;
+    background-image:
+      linear-gradient(rgba(120, 180, 255, .05) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(120, 180, 255, .05) 1px, transparent 1px);
+    background-size: 96px 96px;
+    -webkit-mask-image: radial-gradient(ellipse 80% 75% at 50% 45%, #000 20%, transparent 78%);
+  }
+  .dark-bg .halo {
+    position: absolute; border-radius: 50%; filter: blur(70px); opacity: .55;
+  }
+  .halo-blue { width: 720px; height: 720px; left: 1080px; top: 120px; background: radial-gradient(circle, rgba(28, 118, 255, .42), transparent 68%); }
+  .halo-cyan { width: 560px; height: 560px; left: -120px; top: 560px; background: radial-gradient(circle, rgba(56, 198, 232, .28), transparent 68%); }
+  .dark-bg svg.ribbons { position: absolute; inset: 0; width: 100%; height: 100%; }
+  .ribbon-base { fill: none; stroke: #4aa8ff; stroke-width: 1.6; opacity: .14; }
+  .ribbon-flow { fill: none; stroke: url(#ribbonGrad); stroke-width: 3; stroke-linecap: round; stroke-dasharray: 26 40; opacity: .5; }
+  .ribbon-flow.f2 { stroke: url(#ribbonGrad2); opacity: .38; }
+  .particles { position: absolute; inset: 0; }
+  .particle { position: absolute; left: 0; top: 0; border-radius: 50%; background: #8fd0ff; will-change: transform, opacity; }
+
+  .light-bg {
+    background:
+      radial-gradient(1200px 800px at 88% -10%, rgba(20, 126, 245, .13), transparent 62%),
+      radial-gradient(900px 700px at 0% 108%, rgba(56, 198, 232, .12), transparent 60%),
+      linear-gradient(165deg, #f8fbff 0%, #eef4fb 52%, #e9f1fa 100%);
+  }
+  .light-bg .orb { position: absolute; border-radius: 50%; filter: blur(60px); }
+  .orb-a { width: 620px; height: 620px; right: 40px; top: -220px; background: radial-gradient(circle, rgba(20, 126, 245, .18), transparent 66%); }
+  .orb-b { width: 520px; height: 520px; left: -160px; bottom: -220px; background: radial-gradient(circle, rgba(56, 198, 232, .16), transparent 66%); }
+  .light-bg .dotgrid {
+    position: absolute; inset: 0;
+    background-image: radial-gradient(rgba(20, 80, 160, .13) 1.3px, transparent 1.3px);
+    background-size: 30px 30px;
+    -webkit-mask-image: linear-gradient(125deg, rgba(0,0,0,.9) 0%, transparent 46%);
+  }
+
+  /* ---------- shared typography ---------- */
+  .eyebrow {
+    display: flex; align-items: center; gap: 14px;
+    font-size: 24px; font-weight: 700; letter-spacing: 3px; text-transform: uppercase;
+  }
+  .eyebrow .chip-no {
+    display: inline-flex; align-items: center; justify-content: center;
+    min-width: 46px; height: 34px; padding: 0 10px; border-radius: 10px;
+    font-family: "Bahnschrift", sans-serif; font-size: 20px; font-weight: 700; letter-spacing: 1px;
+    color: #fff; background: linear-gradient(135deg, #147ef5, #38a9f0);
+    box-shadow: 0 6px 16px rgba(20, 126, 245, .35);
+  }
+  .light-ink { color: var(--ink); }
+  .gray { color: var(--gray); }
+
+  .grad-blue {
+    background: linear-gradient(100deg, #0b5fd3 0%, #147ef5 42%, #2fb5ea 100%);
+    -webkit-background-clip: text; background-clip: text; color: transparent;
+  }
+  .grad-white {
+    background: linear-gradient(100deg, #ffffff 8%, #c9e4ff 52%, #6fb6ff 100%);
+    -webkit-background-clip: text; background-clip: text; color: transparent;
+  }
+  .grad-cyan {
+    background: linear-gradient(100deg, #7fe6ff 0%, #45b7ff 46%, #2a8bff 100%);
+    -webkit-background-clip: text; background-clip: text; color: transparent;
+  }
+  .grad-red {
+    background: linear-gradient(100deg, #ffb199 0%, #ff6a5e 46%, #ff3b5c 100%);
+    -webkit-background-clip: text; background-clip: text; color: transparent;
+  }
+
+  /* ---------- app window frames ---------- */
+  .win {
+    position: absolute; border-radius: 18px; background: #fff;
+    box-shadow:
+      0 60px 120px -34px rgba(15, 48, 110, .42),
+      0 30px 60px -24px rgba(15, 48, 110, .28),
+      0 0 0 1px rgba(15, 35, 80, .10);
+    will-change: transform, opacity;
+  }
+  .win-clip { position: absolute; inset: 0; border-radius: 18px; overflow: hidden; background: #fff; }
+  .win-zoom { position: absolute; left: 0; top: 0; width: 100%; height: 100%; transform-origin: 0 0; will-change: transform; }
+  .win-img { position: absolute; left: 0; top: 0; width: 100%; height: 100%; display: block; }
+  .win-shade { position: absolute; inset: 0; background: rgba(6, 12, 24, .78); opacity: 0; }
+
+  .cursor { position: absolute; left: 0; top: 0; width: 46px; height: 46px; z-index: 60; opacity: 0; will-change: transform; pointer-events: none; }
+  .cursor svg { display: block; filter: drop-shadow(0 4px 6px rgba(0,0,0,.35)); }
+  .click-ring {
+    position: absolute; left: 0; top: 0; width: 70px; height: 70px; margin: -35px 0 0 -35px;
+    border-radius: 50%; border: 4px solid rgba(20, 126, 245, .9); opacity: 0; z-index: 61; pointer-events: none;
+  }
+
+  /* ================= S0 ================= */
+  #s0 .eyebrow { color: #ff9a8a; }
+  #s0 .live-dot { width: 14px; height: 14px; border-radius: 50%; background: #ff5a4f; box-shadow: 0 0 0 0 rgba(255,90,79,.6); }
+  .s0-left { position: absolute; left: 112px; top: 150px; width: 1000px; }
+  .s0-h1 { margin-top: 30px; font-size: 138px; font-weight: 900; line-height: 1.08; letter-spacing: -2px; color: #fff; white-space: nowrap; }
+  .s0-h1 .grad-red { filter: drop-shadow(0 0 32px rgba(255, 80, 70, .35)); }
+  .s0-throw { position: absolute; left: 112px; top: 560px; display: flex; align-items: center; gap: 28px; font-size: 104px; font-weight: 900; color: #fff; white-space: nowrap; }
+  .s0-throw .ic { display: grid; place-items: center; width: 112px; height: 112px; border-radius: 30px; color: #ff6a5e; background: rgba(255, 90, 79, .12); border: 1.5px solid rgba(255, 90, 79, .42); position: relative; overflow: hidden; }
+  .s0-throw .slash { position: absolute; left: 12px; right: 12px; top: 50%; height: 8px; margin-top: -4px; border-radius: 4px; background: #ff5a4f; transform: rotate(-45deg); }
+  .s0-line { position: absolute; left: 112px; display: flex; align-items: center; gap: 26px; font-size: 92px; font-weight: 900; white-space: nowrap; }
+  .s0-line .ck { display: grid; place-items: center; width: 96px; height: 96px; border-radius: 50%; color: #052012; background: linear-gradient(135deg, #5ee6a8, #26c281); box-shadow: 0 12px 32px rgba(38, 194, 129, .38); flex: 0 0 96px; }
+  .s0-l1 { top: 570px; color: #fff; }
+  .s0-l2 { top: 700px; }
+  .s0-l2 .txt { position: relative; }
+  .s0-underline { position: absolute; left: 0; right: 0; bottom: -16px; height: 12px; border-radius: 8px; background: linear-gradient(90deg, #147ef5, #38c6e8, transparent); transform-origin: 0 50%; }
+
+  .s0-gauge { position: absolute; left: 1082px; top: 232px; width: 450px; height: 450px; }
+  .s0-gauge svg { width: 100%; height: 100%; overflow: visible; }
+  .s0-gauge .g-center { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; }
+  .s0-gauge .g-letter { font-family: "Bahnschrift", sans-serif; font-size: 120px; font-weight: 700; line-height: 1; color: #fff; letter-spacing: 2px; }
+  .s0-gauge .g-used { margin-top: 14px; font-size: 30px; font-weight: 700; color: #ff9d92; }
+  .s0-gauge .g-free { margin-top: 6px; font-size: 25px; color: #93a9c9; }
+  .s0-gauge-cap { position: absolute; left: 1082px; top: 712px; width: 450px; text-align: center; font-size: 25px; color: #7e98bd; letter-spacing: 1px; }
+
+  .s0-cards { position: absolute; left: 1568px; top: 196px; width: 312px; display: flex; flex-direction: column; gap: 22px; }
+  .s0-card {
+    display: flex; align-items: center; gap: 18px; padding: 20px 20px; height: 132px;
+    border-radius: 24px; background: rgba(22, 40, 74, .68);
+    border: 1.5px solid rgba(130, 185, 255, .22);
+    box-shadow: 0 24px 50px rgba(0, 0, 0, .35), inset 0 1px 0 rgba(255,255,255,.08);
+    will-change: transform, opacity;
+  }
+  .s0-card .tile { display: grid; place-items: center; width: 74px; height: 74px; border-radius: 20px; color: #fff; font-size: 32px; font-weight: 900; flex: 0 0 74px; }
+  .s0-card .nm { font-size: 26px; font-weight: 700; color: #fff; line-height: 1.2; }
+  .s0-card .sz { margin-top: 6px; font-family: "Bahnschrift", sans-serif; font-size: 32px; font-weight: 600; color: #9cc9ff; }
+  .tile-green { background: linear-gradient(135deg, #2fd37a, #12a85a); box-shadow: 0 10px 24px rgba(30, 190, 110, .35); }
+  .tile-violet { background: linear-gradient(135deg, #9b7bff, #6d4df0); box-shadow: 0 10px 24px rgba(120, 90, 250, .35); }
+  .tile-sky { background: linear-gradient(135deg, #3fb9ff, #147ef5); box-shadow: 0 10px 24px rgba(30, 140, 250, .35); }
+
+  /* ================= S1 ================= */
+  .s1-center { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; }
+  .s1-a { padding-top: 10px; }
+  .s1-a .logo { width: 168px; height: 168px; filter: drop-shadow(0 0 46px rgba(80, 190, 255, .5)) drop-shadow(0 18px 30px rgba(0,0,0,.4)); }
+  .s1-a .name { margin-top: 38px; font-size: 118px; font-weight: 900; letter-spacing: 6px; color: #fff; line-height: 1.1; text-shadow: 0 10px 50px rgba(20, 100, 220, .35); }
+  .s1-a .sub { margin-top: 30px; font-size: 40px; font-weight: 500; color: #a9c4e8; letter-spacing: 3px; }
+  .s1-a .meta { margin-top: 38px; display: flex; align-items: center; gap: 20px; font-size: 24px; letter-spacing: 5px; color: #6f8fb8; }
+  .s1-a .meta i { display: block; width: 8px; height: 8px; border-radius: 50%; background: #38c6e8; }
+  .s1-b { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; }
+  .s1-b .pre { font-size: 38px; font-weight: 500; color: #8fb3dd; letter-spacing: 12px; margin-bottom: 18px; }
+  .s1-b .big { display: flex; gap: 16px; font-size: 216px; font-weight: 900; line-height: 1.04; letter-spacing: 8px; }
+  .s1-b .big span { display: inline-block; filter: drop-shadow(0 12px 50px rgba(40, 140, 255, .35)); }
+  .s1-b .subq { margin-top: 28px; font-size: 66px; font-weight: 700; color: #eaf3ff; letter-spacing: 10px; }
+  .s1-b .tags { margin-top: 54px; display: flex; gap: 22px; }
+  .s1-b .tags span {
+    display: inline-flex; align-items: center; gap: 12px; padding: 14px 30px; border-radius: 999px;
+    font-size: 28px; font-weight: 600; color: #d9ecff; background: rgba(30, 70, 130, .45);
+    border: 1.5px solid rgba(120, 190, 255, .3); letter-spacing: 2px;
+  }
+  .s1-b .tags span::before { content: ''; width: 10px; height: 10px; border-radius: 50%; background: #38c6e8; box-shadow: 0 0 12px #38c6e8; }
+  .s1-flow { position: absolute; left: 50%; bottom: 92px; transform: translateX(-50%); width: 900px; height: 60px; opacity: .8; }
+
+  /* ================= S2 ================= */
+  .s2-left { position: absolute; left: 112px; top: 176px; width: 480px; }
+  .s2-left .eyebrow { color: var(--accent-dark); }
+  .s2-h2 { margin-top: 30px; font-size: 100px; font-weight: 900; line-height: 1.1; color: var(--ink); letter-spacing: -1px; }
+  .s2-sub { margin-top: 26px; font-size: 29px; line-height: 1.62; color: #55657d; font-weight: 500; }
+  .s2-stat { position: absolute; left: 0; top: 562px; display: flex; align-items: flex-end; gap: 22px; }
+  .s2-stat .big { font-family: "Bahnschrift", sans-serif; font-size: 200px; font-weight: 700; line-height: .86; }
+  .s2-stat .lbl { padding-bottom: 14px; }
+  .s2-stat .lbl b { display: block; font-size: 34px; font-weight: 800; color: var(--ink); }
+  .s2-stat .lbl span { display: block; margin-top: 6px; font-size: 22px; color: #7c8ba1; }
+  .s2-speed { position: absolute; height: 6px; border-radius: 4px; background: linear-gradient(90deg, rgba(20,126,245,0), rgba(20,126,245,.45)); }
+  .s2-pill {
+    position: absolute; left: 0; top: 784px; display: inline-flex; align-items: center; gap: 12px; padding: 14px 24px; border-radius: 999px;
+    background: #fff; border: 1.5px solid #dbe7f6; box-shadow: 0 10px 26px rgba(25, 70, 140, .08);
+    font-size: 25px; font-weight: 600; color: #40546f;
+  }
+  .s2-pill svg { color: #1f9d68; }
+
+  .s2-win { left: 618px; top: 162px; width: 1262px; height: 788.75px; }
+  .s2-res { opacity: 0; }
+  .s2-scan { opacity: 0; }
+  .hl-box {
+    position: absolute; border-radius: 10px; border: 3px solid #147ef5;
+    box-shadow: 0 0 0 6px rgba(20, 126, 245, .16), 0 12px 30px rgba(20, 126, 245, .22);
+    background: rgba(20, 126, 245, .05); opacity: 0; will-change: opacity;
+  }
+  .s2-tag {
+    position: absolute; left: 0; top: 0; display: inline-flex; align-items: center; gap: 10px; padding: 12px 22px; border-radius: 999px;
+    background: linear-gradient(135deg, #147ef5, #2aa9ec); color: #fff; font-size: 26px; font-weight: 700;
+    box-shadow: 0 16px 34px rgba(20, 126, 245, .4); white-space: nowrap; opacity: 0; transform-origin: 0 50%; z-index: 40;
+  }
+
+  /* ================= S3 ================= */
+  .s3-left { position: absolute; left: 112px; top: 168px; width: 540px; }
+  .s3-left .eyebrow { color: var(--accent-dark); }
+  .s3-h2 { margin-top: 28px; font-size: 96px; font-weight: 900; line-height: 1.12; color: var(--ink); letter-spacing: -1px; }
+  .s3-sub { margin-top: 22px; font-size: 27px; line-height: 1.6; color: #55657d; }
+  .s3-bullets { margin-top: 44px; display: flex; flex-direction: column; gap: 20px; }
+  .s3-bullet { display: flex; align-items: center; gap: 14px; font-size: 27px; font-weight: 600; color: #26364d; white-space: nowrap; }
+  .s3-bullet .bi { display: grid; place-items: center; width: 44px; height: 44px; flex: 0 0 44px; border-radius: 13px; color: #fff; background: linear-gradient(135deg, #147ef5, #38a9f0); box-shadow: 0 8px 18px rgba(20,126,245,.3); }
+
+  .s3-win { left: 640px; top: 118px; width: 1210px; height: 873.9px; }
+  .s3-img { opacity: 0; }
+  .s3-note {
+    position: absolute; left: 64px; top: 566px; width: 860px; display: flex; align-items: center; gap: 20px; padding: 24px 28px;
+    border-radius: 22px; background: #f2f8ff; border: 1.5px solid #bcd9ff; box-shadow: 0 22px 46px rgba(20, 80, 180, .14);
+    opacity: 0; will-change: transform, opacity;
+  }
+  .s3-note .sn-ic { display: grid; place-items: center; width: 62px; height: 62px; flex: 0 0 62px; border-radius: 18px; color: #fff; background: linear-gradient(135deg, #147ef5, #2aa9ec); box-shadow: 0 12px 24px rgba(20,126,245,.3); }
+  .s3-note b { display: block; font-size: 32px; font-weight: 800; color: var(--ink); }
+  .s3-note span { display: block; margin-top: 8px; font-size: 23px; color: #5b6b83; }
+  .s3-precard {
+    position: absolute; left: 225px; top: 284px; width: 949px; height: 294px; border-radius: 14px;
+    border: 3px solid #147ef5; box-shadow: 0 0 0 6px rgba(20,126,245,.14), 0 16px 36px rgba(20,126,245,.2);
+    background: rgba(20,126,245,.04); opacity: 0;
+  }
+  .s3-trackglow {
+    position: absolute; left: 239px; top: 647px; width: 921px; height: 80px; border-radius: 14px;
+    border: 3px solid rgba(20,126,245,.85); box-shadow: 0 0 0 6px rgba(20,126,245,.13);
+    opacity: 0;
+  }
+  .s3-power {
+    position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px;
+    background: rgba(5, 10, 22, .8); opacity: 0; color: #fff; text-align: center;
+  }
+  .s3-power .bolt { display: grid; place-items: center; width: 140px; height: 140px; border-radius: 36px; color: #ffcf5c; background: rgba(255, 190, 60, .14); border: 2px solid rgba(255, 190, 60, .5); box-shadow: 0 0 60px rgba(255, 180, 40, .35); }
+  .s3-power .t1 { font-size: 64px; font-weight: 900; letter-spacing: 8px; }
+  .s3-power .t2 { font-size: 28px; color: #b7c7de; letter-spacing: 2px; }
+  .s3-recover {
+    position: absolute; left: 50%; top: 50%; width: 760px; margin-left: -380px; margin-top: -275px; padding: 40px 44px;
+    border-radius: 28px; background: #ffffff; color: var(--ink);
+    box-shadow: 0 50px 100px -20px rgba(0,0,0,.45), 0 0 0 1px rgba(15,35,80,.08);
+    opacity: 0;
+  }
+  .s3-recover .rh { display: flex; align-items: center; gap: 16px; font-size: 40px; font-weight: 900; }
+  .s3-recover .rh .ic { display: grid; place-items: center; width: 56px; height: 56px; border-radius: 16px; color: #fff; background: linear-gradient(135deg, #147ef5, #2aa9ec); }
+  .s3-recover .rs { display: flex; flex-direction: column; gap: 16px; margin-top: 28px; }
+  .s3-step { display: flex; align-items: center; gap: 16px; padding: 16px 20px; border-radius: 14px; background: #f3f7fd; border: 1px solid #dfeaf8; font-size: 28px; font-weight: 600; color: #26364d; }
+  .s3-step .sn { display: grid; place-items: center; width: 36px; height: 36px; flex: 0 0 36px; border-radius: 50%; color: #fff; background: #147ef5; font-family: "Bahnschrift", sans-serif; font-size: 20px; }
+  .s3-step .st { margin-left: auto; font-size: 23px; font-weight: 600; color: #18794e; display: flex; align-items: center; gap: 6px; }
+  .s3-step .mono { font-size: 24px; color: #0c68d7; }
+
+  /* ================= S4a dark ================= */
+  .s4a-head { position: absolute; left: 0; right: 0; top: 92px; text-align: center; }
+  .s4a-head .eyebrow { justify-content: center; color: #7fc0ff; }
+  .s4a-h2 { margin-top: 20px; font-size: 78px; font-weight: 900; color: #fff; letter-spacing: 1px; }
+  .s4-box {
+    position: absolute; top: 408px; width: 660px; height: 252px; padding: 30px 34px; border-radius: 28px;
+    background: linear-gradient(160deg, rgba(24, 46, 86, .78), rgba(12, 26, 52, .82));
+    border: 1.5px solid rgba(120, 185, 255, .28);
+    box-shadow: 0 34px 70px rgba(0, 0, 0, .4), inset 0 1px 0 rgba(255,255,255,.08);
+    will-change: transform, opacity;
+  }
+  .s4-box.left { left: 150px; }
+  .s4-box.right { left: 1110px; }
+  .s4-box .bl { font-size: 23px; letter-spacing: 3px; color: #7fa6d6; font-weight: 600; }
+  .s4-box .bp { margin-top: 14px; font-size: 27px; line-height: 1.45; color: #fff; word-break: break-all; font-weight: 500; }
+  .s4-badges { display: flex; align-items: center; gap: 14px; margin-top: 20px; }
+  .s4-badge { display: inline-flex; align-items: center; gap: 9px; padding: 10px 18px; border-radius: 999px; font-size: 23px; font-weight: 700; }
+  .s4-badge.amber { color: #1f1402; background: linear-gradient(135deg, #ffd166, #f5a524); box-shadow: 0 10px 24px rgba(245, 165, 36, .3); }
+  .s4-badge.cyan { color: #03202b; background: linear-gradient(135deg, #7fe6ff, #2fb5ea); box-shadow: 0 10px 24px rgba(47, 181, 234, .3); }
+  .s4-badge.ghost { color: #9fc6ff; border: 1px solid rgba(120, 185, 255, .3); }
+  .s4-linkline { position: absolute; left: 0; top: 0; width: 1920px; height: 1080px; pointer-events: none; }
+  .s4-pill-wrap { position: absolute; left: 960px; top: 484px; transform: translate(-50%, -50%); }
+  .s4-pill {
+    display: inline-flex; align-items: center; gap: 10px; padding: 12px 24px; border-radius: 999px;
+    background: #0d2244; border: 1.5px solid rgba(120, 200, 255, .5); color: #d6ecff;
+    font-size: 25px; font-weight: 700; box-shadow: 0 12px 30px rgba(0,0,0,.4); white-space: nowrap;
+  }
+  .s4-nosense-wrap { position: absolute; left: 960px; top: 668px; transform: translate(-50%, -50%); }
+  .s4-nosense {
+    display: inline-flex; align-items: center; gap: 10px; padding: 12px 24px; border-radius: 999px;
+    background: rgba(28, 160, 110, .2); border: 1.5px solid rgba(90, 230, 170, .55); color: #b8ffe0;
+    font-size: 25px; font-weight: 700; white-space: nowrap;
+  }
+  .s4-pkt { position: absolute; left: 0; top: 0; width: 16px; height: 16px; margin: -8px 0 0 -8px; border-radius: 50%; background: #8fe4ff; box-shadow: 0 0 18px 4px rgba(80, 200, 255, .8); opacity: 0; }
+  .s4-repos { position: absolute; left: 1110px; top: 690px; width: 700px; display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+  .s4-repos .rl { width: 100%; font-size: 22px; color: #7fa6d6; letter-spacing: 2px; margin-bottom: 2px; }
+  .s4-repo { display: inline-flex; align-items: center; gap: 8px; padding: 9px 16px; border-radius: 10px; background: rgba(28, 60, 110, .6); border: 1px solid rgba(120, 185, 255, .25); font-family: "Cascadia Mono", monospace; font-size: 23px; color: #cfe6ff; }
+  .s4-repo b { color: #6fd0ff; font-weight: 600; }
+
+  /* ================= S4b light ================= */
+  .s4-light { position: absolute; inset: 0; opacity: 0; will-change: opacity; }
+  .s4b-left { position: absolute; left: 112px; top: 220px; width: 600px; }
+  .s4b-left .eyebrow { color: var(--accent-dark); }
+  .s4b-h2 { margin-top: 28px; font-size: 86px; font-weight: 900; line-height: 1.12; color: var(--ink); white-space: nowrap; }
+  .s4b-sub { margin-top: 24px; font-size: 29px; line-height: 1.62; color: #55657d; }
+  .s4b-points { margin-top: 42px; display: flex; flex-direction: column; gap: 18px; }
+  .s4b-point { display: flex; align-items: center; gap: 14px; font-size: 27px; font-weight: 600; color: #26364d; }
+  .s4b-point svg { color: #147ef5; }
+  .s4b-win { left: 700px; top: 196px; width: 1110px; height: 693.75px; }
+  .s4b-ring {
+    position: absolute; left: 0; top: 0; width: 150px; height: 84px; margin: -42px 0 0 -75px; border-radius: 18px;
+    border: 4px solid #147ef5; box-shadow: 0 0 0 8px rgba(20, 126, 245, .18), 0 14px 30px rgba(20,126,245,.28);
+    opacity: 0;
+  }
+
+  /* ================= S5 ================= */
+  .s5-left { position: absolute; left: 112px; top: 168px; width: 700px; }
+  .s5-left .eyebrow { color: var(--accent-dark); }
+  .s5-h2 { margin-top: 26px; font-size: 100px; font-weight: 900; line-height: 1.1; color: var(--ink); letter-spacing: -1px; }
+  .s5-trust {
+    position: absolute; left: 0; top: 478px; width: 680px; display: flex; align-items: center; gap: 22px; padding: 26px 28px;
+    border-radius: 24px; background: #fff; border: 1.5px solid #dbe7f6; box-shadow: 0 22px 50px rgba(25, 70, 140, .12);
+    will-change: transform, opacity;
+  }
+  .s5-trust .ic { display: grid; place-items: center; width: 78px; height: 78px; flex: 0 0 78px; border-radius: 22px; color: #fff; background: linear-gradient(135deg, #17b878, #0f9d68); box-shadow: 0 12px 26px rgba(23, 184, 120, .35); }
+  .s5-trust b { display: block; font-size: 36px; font-weight: 800; color: var(--ink); }
+  .s5-trust span { display: block; margin-top: 6px; font-size: 22px; color: #6b7c93; }
+  .s5-update {
+    position: absolute; left: 0; top: 650px; width: 680px; display: flex; align-items: center; gap: 18px; padding: 20px 28px;
+    border-radius: 20px; background: #fff; border: 1.5px solid #dbe7f6; box-shadow: 0 18px 40px rgba(25, 70, 140, .1);
+    will-change: transform, opacity;
+  }
+  .s5-update .ic { display: grid; place-items: center; width: 54px; height: 54px; border-radius: 16px; color: #0c68d7; background: #e3f0ff; }
+  .s5-update b { font-size: 29px; font-weight: 700; color: var(--ink); }
+  .s5-update .ok { margin-left: auto; padding: 8px 16px; border-radius: 999px; font-size: 22px; font-weight: 700; color: #18794e; background: #e8f8ef; white-space: nowrap; }
+  .s5-stack { position: absolute; left: 0; top: 786px; display: flex; gap: 14px; flex-wrap: wrap; width: 680px; }
+  .s5-stack span { padding: 11px 20px; border-radius: 12px; font-size: 24px; font-weight: 600; color: #3a4d66; background: #fff; border: 1.5px solid #dbe7f6; box-shadow: 0 8px 20px rgba(25,70,140,.07); }
+  .s5-card {
+    position: absolute; left: 880px; width: 960px; height: 232px; border-radius: 26px; background: #fff;
+    border: 1.5px solid #dbe7f6; box-shadow: 0 26px 60px rgba(25, 70, 140, .14);
+    display: flex; align-items: center; gap: 30px; padding: 22px 26px; will-change: transform, opacity;
+  }
+  .s5-card .thumb { width: 430px; height: 188px; flex: 0 0 430px; border-radius: 16px; overflow: hidden; background: #f6f9fd; border: 1px solid #e3ecf7; position: relative; }
+  .s5-card .thumb img { width: 100%; height: 100%; object-fit: cover; object-position: left top; display: block; }
+  .s5-card .txt { min-width: 0; }
+  .s5-card .tc { display: flex; align-items: center; gap: 14px; }
+  .s5-card .tc .ic { display: grid; place-items: center; width: 52px; height: 52px; border-radius: 15px; color: #0c68d7; background: #e3f0ff; }
+  .s5-card .tc b { font-size: 36px; font-weight: 800; color: var(--ink); }
+  .s5-card .desc { margin-top: 14px; font-size: 24px; line-height: 1.55; color: #5b6b83; }
+  .s5-card .pills { margin-top: 16px; display: flex; gap: 10px; flex-wrap: wrap; }
+  .s5-card .pills span { padding: 7px 14px; border-radius: 999px; font-size: 20px; font-weight: 600; color: #0c68d7; background: #e8f2ff; }
+
+  /* ================= S6 ================= */
+  .s6-wrap { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; text-align: center; padding-top: 108px; }
+  .s6-icon { width: 136px; height: 136px; filter: drop-shadow(0 0 40px rgba(80, 190, 255, .5)); }
+  .s6-name { margin-top: 26px; font-size: 104px; font-weight: 900; letter-spacing: 8px; color: #fff; line-height: 1.1; text-shadow: 0 10px 44px rgba(20, 100, 220, .35); }
+  .s6-quote { margin-top: 34px; font-size: 104px; font-weight: 900; letter-spacing: 12px; line-height: 1.1; }
+  .s6-quote span { display: inline-block; filter: drop-shadow(0 10px 40px rgba(40, 140, 255, .35)); }
+  .s6-sub { margin-top: 20px; font-size: 48px; font-weight: 600; color: #e4f0ff; letter-spacing: 5px; }
+  .s6-cta {
+    margin-top: 52px; display: inline-flex; align-items: center; gap: 18px; padding: 22px 42px; border-radius: 999px;
+    background: rgba(22, 46, 88, .72); border: 1.5px solid rgba(120, 190, 255, .42);
+    box-shadow: 0 24px 56px rgba(0, 0, 0, .4), 0 0 0 6px rgba(20, 126, 245, .08);
+    font-family: "Bahnschrift", "Segoe UI", sans-serif; font-size: 38px; font-weight: 600; color: #fff; letter-spacing: 1px;
+    will-change: transform, opacity;
+  }
+  .s6-cta .gh { width: 44px; height: 44px; color: #fff; }
+  .s6-chips { margin-top: 40px; display: flex; gap: 18px; }
+  .s6-chips span { padding: 12px 26px; border-radius: 999px; font-size: 25px; font-weight: 600; color: #cfe4ff; background: rgba(26, 56, 104, .55); border: 1.5px solid rgba(120, 185, 255, .26); letter-spacing: 1px; }
+  .s6-ver { position: absolute; bottom: 44px; left: 0; right: 0; text-align: center; font-size: 21px; color: #5f7fa8; letter-spacing: 3px; }
+
+  #blackout { position: absolute; inset: 0; background: #000; pointer-events: none; opacity: 0; z-index: 100; }
+  #vignette { position: absolute; inset: 0; pointer-events: none; z-index: 90; background: radial-gradient(ellipse 100% 90% at 50% 50%, transparent 62%, rgba(0, 10, 26, .35) 100%); opacity: 0; }
+</style>
+</head>
+<body>
+<div id="stage">
+
+  <!-- ===================== S0 : HOOK ===================== -->
+  <section class="scene" id="s0">
+    <div class="bg dark-bg">
+      <div class="halo halo-blue"></div><div class="halo halo-cyan"></div>
+      <svg class="ribbons" viewBox="0 0 1920 1080" preserveAspectRatio="none">
+        <defs>
+          <linearGradient id="ribbonGrad" x1="0" y1="0" x2="1" y2="0">
+            <stop offset="0" stop-color="#38c6e8" stop-opacity="0"/><stop offset=".45" stop-color="#4da3ff" stop-opacity=".9"/><stop offset="1" stop-color="#38c6e8" stop-opacity="0"/>
+          </linearGradient>
+          <linearGradient id="ribbonGrad2" x1="0" y1="0" x2="1" y2="0">
+            <stop offset="0" stop-color="#2a8bff" stop-opacity="0"/><stop offset=".5" stop-color="#7fe6ff" stop-opacity=".8"/><stop offset="1" stop-color="#2a8bff" stop-opacity="0"/>
+          </linearGradient>
+        </defs>
+        <path class="ribbon-base" d="M-80,820 C 360,640 640,960 1060,780 S 1680,560 2000,700"/>
+        <path class="ribbon-flow" id="s0-r1" d="M-80,820 C 360,640 640,960 1060,780 S 1680,560 2000,700"/>
+        <path class="ribbon-base" d="M-80,930 C 400,760 760,1040 1220,860 S 1760,680 2000,800"/>
+        <path class="ribbon-flow f2" id="s0-r2" d="M-80,930 C 400,760 760,1040 1220,860 S 1760,680 2000,800"/>
+        <path class="ribbon-base" d="M-80,180 C 320,340 720,90 1140,260 S 1720,470 2000,340"/>
+        <path class="ribbon-flow f2" id="s0-r3" d="M-80,180 C 320,340 720,90 1140,260 S 1720,470 2000,340"/>
+      </svg>
+      <div class="grid"></div>
+      <div class="particles" id="s0-particles"></div>
+    </div>
+    <div class="s0-left">
+      <div class="eyebrow" id="s0-eyebrow"><span class="live-dot"></span>C 盘空间告急</div>
+      <div class="s0-h1" id="s0-h1">C 盘又<span class="grad-red">红了</span>？</div>
+    </div>
+    <div class="s0-throw" id="s0-throw">
+      <span class="ic">
+        <svg width="62" height="62" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/><line x1="10" x2="10" y1="11" y2="17"/><line x1="14" x2="14" y1="11" y2="17"/></svg>
+        <span class="slash" id="s0-slash"></span>
+      </span>
+      先别急着删！
+    </div>
+    <div class="s0-line s0-l1" id="s0-l1">
+      <span class="ck"><svg width="54" height="54" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg></span>
+      文件不用删
+    </div>
+    <div class="s0-line s0-l2" id="s0-l2">
+      <span class="txt grad-cyan">换个地方放就行</span>
+      <span class="s0-underline" id="s0-underline"></span>
+    </div>
+
+    <div class="s0-gauge" id="s0-gauge">
+      <svg viewBox="0 0 450 450">
+        <defs>
+          <linearGradient id="gaugeAmber" x1="0" y1="0" x2="1" y2="1">
+            <stop offset="0" stop-color="#ffd166"/><stop offset="1" stop-color="#f59e0b"/>
+          </linearGradient>
+          <linearGradient id="gaugeRed" x1="0" y1="0" x2="1" y2="1">
+            <stop offset="0" stop-color="#ff7a5c"/><stop offset=".55" stop-color="#ff3b5c"/><stop offset="1" stop-color="#d81f4a"/>
+          </linearGradient>
+        </defs>
+        <circle cx="225" cy="225" r="182" fill="none" stroke="rgba(255,255,255,.08)" stroke-width="34"/>
+        <circle id="s0-ring-amber" cx="225" cy="225" r="182" fill="none" stroke="url(#gaugeAmber)" stroke-width="34" stroke-linecap="round" transform="rotate(-90 225 225)"/>
+        <circle id="s0-ring-red" cx="225" cy="225" r="182" fill="none" stroke="url(#gaugeRed)" stroke-width="34" stroke-linecap="round" transform="rotate(-90 225 225)" filter="drop-shadow(0 0 18px rgba(255,70,90,.65))"/>
+      </svg>
+      <div class="g-center">
+        <div class="g-letter">C:</div>
+        <div class="g-used">已用 <span id="s0-used" class="num">82</span>%</div>
+        <div class="g-free">剩余 <span id="s0-free" class="num">1.2</span> GB</div>
+      </div>
+    </div>
+    <div class="s0-gauge-cap" id="s0-gauge-cap">系统盘 · 总容量 240 GB</div>
+
+    <div class="s0-cards">
+      <div class="s0-card" id="s0-card1"><div class="tile tile-green">微</div><div><div class="nm">微信文件</div><div class="sz">32.4 GB</div></div></div>
+      <div class="s0-card" id="s0-card2"><div class="tile tile-violet">游</div><div><div class="nm">Steam 游戏库</div><div class="sz">24.6 GB</div></div></div>
+      <div class="s0-card" id="s0-card3"><div class="tile tile-sky">&lt;/&gt;</div><div><div class="nm">开发缓存</div><div class="sz">12.8 GB</div></div></div>
+    </div>
+  </section>
+
+  <!-- ===================== S1 : BRAND ===================== -->
+  <section class="scene" id="s1">
+    <div class="bg dark-bg">
+      <div class="halo halo-blue"></div><div class="halo halo-cyan"></div>
+      <svg class="ribbons" viewBox="0 0 1920 1080" preserveAspectRatio="none">
+        <path class="ribbon-base" d="M-80,820 C 360,640 640,960 1060,780 S 1680,560 2000,700"/>
+        <path class="ribbon-flow" id="s1-r1" d="M-80,820 C 360,640 640,960 1060,780 S 1680,560 2000,700"/>
+        <path class="ribbon-base" d="M-80,930 C 400,760 760,1040 1220,860 S 1760,680 2000,800"/>
+        <path class="ribbon-flow f2" id="s1-r2" d="M-80,930 C 400,760 760,1040 1220,860 S 1760,680 2000,800"/>
+        <path class="ribbon-base" d="M-80,180 C 320,340 720,90 1140,260 S 1720,470 2000,340"/>
+        <path class="ribbon-flow f2" id="s1-r3" d="M-80,180 C 320,340 720,90 1140,260 S 1720,470 2000,340"/>
+      </svg>
+      <div class="grid"></div>
+      <div class="particles" id="s1-particles"></div>
+    </div>
+
+    <div class="s1-center s1-a" id="s1-a">
+      <img class="logo" id="s1-logo" src="icon.png" alt="">
+      <div class="name" id="s1-name">大禹磁盘管理器</div>
+      <div class="sub" id="s1-sub">专注 C 盘治理的 Windows 桌面工具</div>
+      <div class="meta" id="s1-meta"><span>疏导归流</span><i></i><span>WINDOWS 桌面端</span><i></i><span>LOCAL FIRST</span></div>
+    </div>
+
+    <div class="s1-b" id="s1-b">
+      <div class="pre" id="s1-pre">取大禹治水之意</div>
+      <div class="big" id="s1-big"><span class="grad-cyan">疏</span><span class="grad-cyan">导</span><span class="grad-cyan">归</span><span class="grad-cyan">流</span></div>
+      <div class="subq" id="s1-subq">而非东搬西塞</div>
+      <div class="tags" id="s1-tags"><span>不删文件</span><span>安全迁移</span><span>统一治理</span></div>
+      <svg class="s1-flow" viewBox="0 0 900 60">
+        <defs>
+          <linearGradient id="s1line" x1="0" y1="0" x2="1" y2="0">
+            <stop offset="0" stop-color="#38c6e8" stop-opacity="0"/><stop offset=".5" stop-color="#4da3ff" stop-opacity=".9"/><stop offset="1" stop-color="#38c6e8" stop-opacity="0"/>
+          </linearGradient>
+        </defs>
+        <path id="s1-wave" d="M0,34 C 120,6 220,58 340,32 S 580,4 700,32 S 860,52 900,30" fill="none" stroke="url(#s1line)" stroke-width="4" stroke-linecap="round" stroke-dasharray="18 26"/>
+      </svg>
+    </div>
+  </section>
+
+  <!-- ===================== S2 : SCAN ===================== -->
+  <section class="scene" id="s2">
+    <div class="bg light-bg">
+      <div class="orb orb-a"></div><div class="orb orb-b"></div><div class="dotgrid"></div>
+    </div>
+    <div class="s2-left">
+      <div class="eyebrow" id="s2-eyebrow"><span class="chip-no">01</span> 智能扫描</div>
+      <div class="s2-h2" id="s2-h2">一键扫描<br><span class="grad-blue">C 盘</span></div>
+      <div class="s2-sub" id="s2-sub">直接解析 NTFS 的 $MFT 主文件表，<br>大目录自动识别，扫描提速约 2 倍。</div>
+      <div class="s2-stat" id="s2-stat">
+        <div class="big grad-blue num" id="s2-big">2×</div>
+        <div class="lbl"><b>扫描提速</b><span>实测 20.8s → 10.5s</span></div>
+        <div class="s2-speed" id="s2-sp1" style="width:150px; left:0; top:-26px;"></div>
+        <div class="s2-speed" id="s2-sp2" style="width:96px; left:0; top:-8px;"></div>
+      </div>
+      <div class="s2-pill" id="s2-pill">
+        <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/></svg>
+        只读分析 · 不改动任何文件
+      </div>
+    </div>
+
+    <div class="win s2-win" id="s2-win">
+      <div class="win-clip">
+        <div class="win-zoom" id="s2-zoom">
+          <img class="win-img" id="s2-img-empty" src="shots/scan-empty.png" alt="">
+          <img class="win-img s2-scan" id="s2-img-scan" src="shots/scanning.png" alt="">
+          <img class="win-img s2-res" id="s2-img-res" src="shots/scan-results.png" alt="">
+          <div class="hl-box" id="s2-hl1" style="left:249px; top:337px; width:958px; height:46px;"></div>
+          <div class="hl-box" id="s2-hl2" style="left:249px; top:392px; width:958px; height:46px;"></div>
+          <div class="hl-box" id="s2-hl3" style="left:249px; top:446px; width:958px; height:46px;"></div>
+          <div class="hl-box" id="s2-hl4" style="left:249px; top:500px; width:958px; height:46px;"></div>
+        </div>
+      </div>
+    </div>
+    <div class="s2-tag" id="s2-tag">✦ 自动识别 4 个大目录</div>
+    <div class="cursor" id="s2-cursor"><svg viewBox="0 0 24 24" width="46" height="46"><path d="M5 2.5l14.5 8.2-6.2 1.6-3.6 6.4z" fill="#101827" stroke="#fff" stroke-width="1.8" stroke-linejoin="round"/></svg></div>
+    <div class="click-ring" id="s2-ring"></div>
+  </section>
+
+  <!-- ===================== S3 : SAFE MIGRATION ===================== -->
+  <section class="scene" id="s3">
+    <div class="bg light-bg">
+      <div class="orb orb-a"></div><div class="orb orb-b"></div><div class="dotgrid"></div>
+    </div>
+    <div class="s3-left">
+      <div class="eyebrow" id="s3-eyebrow"><span class="chip-no">02</span> 安全迁移</div>
+      <div class="s3-h2" id="s3-h2">七步状态机<br><span class="grad-blue">步步落盘</span></div>
+      <div class="s3-sub" id="s3-sub">每个阶段先写恢复日志、再执行动作，<br>失败或断电都有明确的状态与退路。</div>
+      <div class="s3-bullets">
+        <div class="s3-bullet" id="s3-b1"><span class="bi"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg></span>预检空间、占用与权限</div>
+        <div class="s3-bullet" id="s3-b2"><span class="bi"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg></span>复制·校验·切换·建链·回收</div>
+        <div class="s3-bullet" id="s3-b3"><span class="bi"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg></span>断电可自动恢复 / 安全回滚</div>
+        <div class="s3-bullet" id="s3-b4"><span class="bi"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg></span>原目录走回收站，优先保数据</div>
+      </div>
+    </div>
+
+    <div class="win s3-win" id="s3-win">
+      <div class="win-clip">
+        <div class="win-zoom" id="s3-zoom">
+          <img class="win-img" id="s3-img-pre" src="shots/migrate-precheck.png" alt="">
+          <img class="win-img s3-img" id="s3-img-copying" src="shots/stage-copying.png" alt="">
+          <img class="win-img s3-img" id="s3-img-verifying" src="shots/stage-verifying.png" alt="">
+          <img class="win-img s3-img" id="s3-img-renaming" src="shots/stage-renaming_source.png" alt="">
+          <img class="win-img s3-img" id="s3-img-syncing" src="shots/stage-syncing.png" alt="">
+          <img class="win-img s3-img" id="s3-img-junction" src="shots/stage-creating_junction.png" alt="">
+          <img class="win-img s3-img" id="s3-img-recording" src="shots/stage-recording.png" alt="">
+          <img class="win-img s3-img" id="s3-img-cleaning" src="shots/stage-cleaning.png" alt="">
+          <div class="s3-precard" id="s3-precard"></div>
+          <div class="s3-trackglow" id="s3-trackglow"></div>
+        </div>
+        <div class="s3-note" id="s3-note">
+          <div class="sn-ic"><svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6h11"/><path d="M9 12h11"/><path d="M9 18h11"/><path d="M4 6h.01"/><path d="M4 12h.01"/><path d="M4 18h.01"/></svg></div>
+          <div><b>每一步：先写恢复日志，再执行动作</b><span>任意阶段失败或断电，重启后都能自动续上，或回滚到迁移前</span></div>
+        </div>
+        <div class="win-shade" id="s3-shade"></div>
+        <div class="s3-power" id="s3-power">
+          <div class="bolt" id="s3-bolt"><svg width="76" height="76" viewBox="0 0 24 24" fill="currentColor"><path d="M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z"/></svg></div>
+          <div class="t1">突然断电</div>
+          <div class="t2">模拟：迁移进行到一半时应用被中断</div>
+        </div>
+        <div class="s3-recover" id="s3-recover">
+          <div class="rh"><span class="ic"><svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg></span>重启后，自动恢复</div>
+          <div class="rs">
+            <div class="s3-step" id="s3-st1"><span class="sn">1</span> 读取恢复日志 <span class="mono">operation_journal</span></div>
+            <div class="s3-step" id="s3-st2"><span class="sn">2</span> 按阶段自动恢复，或安全回滚到迁移前</div>
+            <div class="s3-step" id="s3-st3"><span class="sn">3</span> 数据完好，原路径照常可用 <span class="st"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>零丢失</span></div>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div class="cursor" id="s3-cursor"><svg viewBox="0 0 24 24" width="46" height="46"><path d="M5 2.5l14.5 8.2-6.2 1.6-3.6 6.4z" fill="#101827" stroke="#fff" stroke-width="1.8" stroke-linejoin="round"/></svg></div>
+    <div class="click-ring" id="s3-ring"></div>
+  </section>
+
+  <!-- ===================== S4 : JUNCTION (+ LINKS) ===================== -->
+  <section class="scene" id="s4">
+    <div class="bg dark-bg" id="s4-bg-dark">
+      <div class="halo halo-blue"></div><div class="halo halo-cyan"></div>
+      <svg class="ribbons" viewBox="0 0 1920 1080" preserveAspectRatio="none">
+        <path class="ribbon-base" d="M-80,820 C 360,640 640,960 1060,780 S 1680,560 2000,700"/>
+        <path class="ribbon-flow" id="s4-r1" d="M-80,820 C 360,640 640,960 1060,780 S 1680,560 2000,700"/>
+        <path class="ribbon-base" d="M-80,180 C 320,340 720,90 1140,260 S 1720,470 2000,340"/>
+        <path class="ribbon-flow f2" id="s4-r3" d="M-80,180 C 320,340 720,90 1140,260 S 1720,470 2000,340"/>
+      </svg>
+      <div class="grid"></div>
+      <div class="particles" id="s4-particles"></div>
+    </div>
+
+    <div class="s4a-head" id="s4a-head">
+      <div class="eyebrow"><span class="chip-no">03</span> 透明链接</div>
+      <div class="s4a-h2" id="s4a-h2">原路径照常可用，应用<span class="grad-cyan">毫无感知</span></div>
+    </div>
+
+    <svg class="s4-linkline" viewBox="0 0 1920 1080">
+      <defs>
+        <linearGradient id="s4link" x1="0" y1="0" x2="1" y2="0">
+          <stop offset="0" stop-color="#38c6e8"/><stop offset="1" stop-color="#4da3ff"/>
+        </linearGradient>
+      </defs>
+      <path id="s4-line-base" d="M 812,534 C 900,534 1020,534 1108,534" fill="none" stroke="rgba(120,190,255,.2)" stroke-width="6" stroke-linecap="round"/>
+      <path id="s4-line-flow" d="M 812,534 C 900,534 1020,534 1108,534" fill="none" stroke="url(#s4link)" stroke-width="6" stroke-linecap="round" stroke-dasharray="18 22" filter="drop-shadow(0 0 10px rgba(80,190,255,.7))"/>
+      <path id="s4-arrow" d="M 1092,516 L 1114,534 L 1092,552" fill="none" stroke="#6fd0ff" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>
+    </svg>
+
+    <div class="s4-box left" id="s4-left">
+      <div class="bl">原路径 · 应用看到的目录</div>
+      <div class="bp mono">C:\Users\Alex\Documents\WeChat Files</div>
+      <div class="s4-badges">
+        <span class="s4-badge amber" id="s4-badge-junction">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
+          目录联接 Junction
+        </span>
+        <span class="s4-badge ghost" id="s4-badge-app">应用无需修改</span>
+      </div>
+    </div>
+
+    <div class="s4-box right" id="s4-right">
+      <div class="bl">真实数据 · 存放于迁移仓库</div>
+      <div class="bp mono">D:\Migrated\wechat\8f3c2a1e-…\data</div>
+      <div class="s4-badges">
+        <span class="s4-badge cyan" id="s4-badge-repo">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>
+          统一仓库 D:\Migrated
+        </span>
+      </div>
+    </div>
+
+    <div class="s4-pill-wrap"><div class="s4-pill" id="s4-pill">junction · 目录联接</div></div>
+    <div class="s4-nosense-wrap"><div class="s4-nosense" id="s4-nosense">
+      <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>
+      照常读写 · 毫无感知
+    </div></div>
+    <div class="s4-pkt" id="s4-pkt1"></div>
+    <div class="s4-pkt" id="s4-pkt2"></div>
+    <div class="s4-pkt" id="s4-pkt3"></div>
+    <div class="s4-repos" id="s4-repos">
+      <div class="rl">仓库目录 · 统一归集，历史可查</div>
+      <span class="s4-repo" id="s4-repo1"><b>wechat</b></span>
+      <span class="s4-repo" id="s4-repo2"><b>npm-cache</b></span>
+      <span class="s4-repo" id="s4-repo3"><b>steam</b></span>
+      <span class="s4-repo" id="s4-repo4"><b>jetbrains</b></span>
+    </div>
+
+    <div class="s4-light" id="s4-light">
+      <div class="bg light-bg">
+        <div class="orb orb-a"></div><div class="orb orb-b"></div><div class="dotgrid"></div>
+      </div>
+      <div class="s4b-left">
+        <div class="eyebrow" id="s4b-eyebrow"><span class="chip-no">03</span> 软链接管理</div>
+        <div class="s4b-h2" id="s4b-h2">随时<span class="grad-blue">一键还原</span></div>
+        <div class="s4b-sub" id="s4b-sub">查看已迁移目录的连接状态，需要时还原或断开链接。</div>
+        <div class="s4b-points">
+          <div class="s4b-point" id="s4b-p1"><svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>一键还原：数据搬回原位，恢复普通目录</div>
+          <div class="s4b-point" id="s4b-p2"><svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>自动检测失效链接与待清理状态</div>
+        </div>
+      </div>
+      <div class="win s4b-win" id="s4b-win">
+        <div class="win-clip">
+          <img class="win-img" src="shots/links.png" alt="">
+          <div class="s4b-ring" id="s4b-ring" style="left:959px; top:235px;"></div>
+        </div>
+      </div>
+      <div class="cursor" id="s4b-cursor"><svg viewBox="0 0 24 24" width="46" height="46"><path d="M5 2.5l14.5 8.2-6.2 1.6-3.6 6.4z" fill="#101827" stroke="#fff" stroke-width="1.8" stroke-linejoin="round"/></svg></div>
+    </div>
+  </section>
+
+  <!-- ===================== S5 : GOVERNANCE ===================== -->
+  <section class="scene" id="s5">
+    <div class="bg light-bg">
+      <div class="orb orb-a"></div><div class="orb orb-b"></div><div class="dotgrid"></div>
+    </div>
+    <div class="s5-left">
+      <div class="eyebrow" id="s5-eyebrow"><span class="chip-no">04</span> 统一治理</div>
+      <div class="s5-h2" id="s5-h2">统一治理<br><span class="grad-blue">本地安心</span></div>
+
+      <div class="s5-trust" id="s5-trust">
+        <div class="ic"><svg width="42" height="42" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/></svg></div>
+        <div>
+          <b>本地运行 · 数据不上传</b>
+          <span>配置、记录与日志只保存在本机 %LOCALAPPDATA%</span>
+        </div>
+      </div>
+
+      <div class="s5-update" id="s5-update">
+        <div class="ic"><svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M3 21v-5h5"/></svg></div>
+        <b>自动更新</b>
+        <span class="ok">当前 v0.1.0 · 已是最新</span>
+      </div>
+
+      <div class="s5-stack" id="s5-stack">
+        <span>Tauri 2</span><span>Rust</span><span>Vue 3</span><span>Apache-2.0 开源</span>
+      </div>
+    </div>
+
+    <div class="s5-card" id="s5-card1" style="top:148px;">
+      <div class="thumb"><img src="shots/thumb-links.png" alt=""></div>
+      <div class="txt">
+        <div class="tc"><span class="ic"><svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg></span><b>软链接管理</b></div>
+        <div class="desc">连接状态一目了然，失效链接自动检测</div>
+        <div class="pills"><span>还原</span><span>断开</span><span>状态检测</span></div>
+      </div>
+    </div>
+    <div class="s5-card" id="s5-card2" style="top:406px;">
+      <div class="thumb"><img src="shots/thumb-history.png" alt=""></div>
+      <div class="txt">
+        <div class="tc"><span class="ic"><svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l4 2"/></svg></span><b>操作历史</b></div>
+        <div class="desc">每次迁移、还原、断开全程留痕，可追溯</div>
+        <div class="pills"><span>按类型筛选</span><span>导出日志</span></div>
+      </div>
+    </div>
+    <div class="s5-card" id="s5-card3" style="top:664px;">
+      <div class="thumb"><img src="shots/thumb-settings.png" alt=""></div>
+      <div class="txt">
+        <div class="tc"><span class="ic"><svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><line x1="21" x2="14" y1="4" y2="4"/><line x1="10" x2="3" y1="4" y2="4"/><line x1="21" x2="12" y1="12" y2="12"/><line x1="8" x2="3" y1="12" y2="12"/><line x1="21" x2="16" y1="20" y2="20"/><line x1="12" x2="3" y1="20" y2="20"/><line x1="14" x2="14" y1="2" y2="6"/><line x1="8" x2="8" y1="10" y2="14"/><line x1="16" x2="16" y1="18" y2="22"/></svg></span><b>设置与仓库</b></div>
+        <div class="desc">迁移仓库、扫描阈值、排除路径自由配置</div>
+        <div class="pills"><span>仓库路径</span><span>大目录阈值</span><span>排除路径</span></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ===================== S6 : OUTRO ===================== -->
+  <section class="scene" id="s6">
+    <div class="bg dark-bg">
+      <div class="halo halo-blue"></div><div class="halo halo-cyan"></div>
+      <svg class="ribbons" viewBox="0 0 1920 1080" preserveAspectRatio="none">
+        <path class="ribbon-base" d="M-80,860 C 360,680 640,1000 1060,820 S 1680,600 2000,740"/>
+        <path class="ribbon-flow" id="s6-r1" d="M-80,860 C 360,680 640,1000 1060,820 S 1680,600 2000,740"/>
+        <path class="ribbon-base" d="M-80,960 C 400,790 760,1070 1220,890 S 1760,710 2000,830"/>
+        <path class="ribbon-flow f2" id="s6-r2" d="M-80,960 C 400,790 760,1070 1220,890 S 1760,710 2000,830"/>
+        <path class="ribbon-base" d="M-80,150 C 320,310 720,60 1140,230 S 1720,440 2000,310"/>
+        <path class="ribbon-flow f2" id="s6-r3" d="M-80,150 C 320,310 720,60 1140,230 S 1720,440 2000,310"/>
+      </svg>
+      <div class="grid"></div>
+      <div class="particles" id="s6-particles"></div>
+    </div>
+    <div class="s6-wrap">
+      <img class="s6-icon" id="s6-icon" src="icon.png" alt="">
+      <div class="s6-name" id="s6-name">大禹磁盘管理器</div>
+      <div class="s6-quote" id="s6-quote"><span class="grad-cyan">疏</span><span class="grad-cyan">导</span><span class="grad-cyan">归</span><span class="grad-cyan">流</span></div>
+      <div class="s6-sub" id="s6-sub">让 C 盘再也不用东搬西塞</div>
+      <div class="s6-cta" id="s6-cta">
+        <svg class="gh" viewBox="0 0 24 24" fill="currentColor"><path d="M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12"/></svg>
+        github.com/yangshare/dayu-disk-manager
+      </div>
+      <div class="s6-chips" id="s6-chips">
+        <span>开源免费 · Apache-2.0</span><span>Tauri 2 + Rust + Vue 3</span><span>Windows 10 / 11</span>
+      </div>
+    </div>
+    <div class="s6-ver" id="s6-ver">大禹磁盘管理器 · v0.1.0</div>
+  </section>
+
+  <div id="vignette"></div>
+  <div id="blackout"></div>
+</div>
+<script src="stage.js"></script>
+</body>
+</html>
