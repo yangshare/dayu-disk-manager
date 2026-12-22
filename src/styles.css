@@ -51,10 +51,9 @@ button:disabled { cursor: default; opacity: .56; }
   place-items: center;
   border: 0;
   border-radius: 50%;
-  color: transparent;
-  transition: color .15s ease, filter .15s ease;
+  color: rgba(40, 31, 31, .68);
+  transition: filter .15s ease;
 }
-.traffic-lights:hover .traffic-button { color: rgba(40, 31, 31, .68); }
 .traffic-button:hover { filter: brightness(.92); }
 .traffic-close { background: #ff5f57; }
 .traffic-minimize { background: #febc2e; }
