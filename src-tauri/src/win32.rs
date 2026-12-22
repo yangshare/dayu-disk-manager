@@ -1080,6 +1080,64 @@ pub fn request_elevation(params: &str) -> Result<ElevationOutcome, VolumeError> 
     Ok(classify_shell_result(hinst.0 as isize))
 }
 
+/// 校验待打开目录路径：非空、无 NUL、绝对路径、存在且是目录。
+pub fn validate_open_directory_path(path: &Path) -> AppResult<()> {
+    let text = path.to_string_lossy();
+    if text.trim().is_empty() {
+        return Err(AppError::Win32("目录路径为空".into()));
+    }
+    if text.contains('\0') {
+        return Err(AppError::Win32("目录路径包含非法字符".into()));
+    }
+    if !path.is_absolute() {
+        return Err(AppError::Win32("目录路径不是绝对路径".into()));
+    }
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.is_dir() => Ok(()),
+        Ok(_) => Err(AppError::Win32("路径不是目录".into())),
+        Err(e) => Err(AppError::Win32(format!("目录不存在或无法访问: {e}"))),
+    }
+}
+
+/// `ShellExecuteW` 返回值分类：>32 表示成功，否则保留原始 code。
+pub fn classify_open_directory_result(hinst: isize) -> Result<(), u32> {
+    if hinst > 32 {
+        Ok(())
+    } else {
+        Err(hinst as u32)
+    }
+}
+
+/// 用 Windows 资源管理器打开指定目录。
+#[cfg(windows)]
+pub fn open_directory(path: &Path) -> AppResult<()> {
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    validate_open_directory_path(path)?;
+    let verb = to_wide("explore");
+    let wide_path = to_wide(&path_to_str(path));
+    let hinst = unsafe {
+        ShellExecuteW(
+            None,
+            PCWSTR(verb.as_ptr()),
+            PCWSTR(wide_path.as_ptr()),
+            None,
+            None,
+            SW_SHOWNORMAL,
+        )
+    };
+    classify_open_directory_result(hinst.0 as isize)
+        .map_err(|code| AppError::Win32(format!("打开目录失败（ShellExecuteW 返回 {code}）")))
+}
+
+/// 非 Windows 平台 stub。
+#[cfg(not(windows))]
+pub fn open_directory(_path: &Path) -> AppResult<()> {
+    Err(AppError::Win32("仅支持 Windows".into()))
+}
+
 // ===== 非 windows 平台 stub（保证 cargo build 通过） =====
 
 #[cfg(not(windows))]
@@ -1873,6 +1931,36 @@ mod tests {
             classify_shell_result(31),
             ElevationOutcome::Failed { code: 31 }
         );
+    }
+
+    /// open_directory 返回值分类：>32 成功，否则失败并保留 code。
+    #[test]
+    fn classify_open_directory_result_boundaries() {
+        assert_eq!(classify_open_directory_result(33), Ok(()));
+        assert_eq!(classify_open_directory_result(42), Ok(()));
+        assert_eq!(classify_open_directory_result(32), Err(32));
+        assert_eq!(classify_open_directory_result(2), Err(2));
+        assert_eq!(classify_open_directory_result(0), Err(0));
+    }
+
+    /// 已存在目录通过校验。
+    #[test]
+    fn validate_open_directory_path_accepts_existing_dir() {
+        let dir = TempDir::new().unwrap();
+        assert!(validate_open_directory_path(dir.path()).is_ok());
+    }
+
+    /// 空路径、相对路径、NUL、文件、不存在路径均被拒绝。
+    #[test]
+    fn validate_open_directory_path_rejects_invalid_paths() {
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, "x").unwrap();
+        assert!(validate_open_directory_path(Path::new("")).is_err());
+        assert!(validate_open_directory_path(Path::new("relative\\dir")).is_err());
+        assert!(validate_open_directory_path(Path::new("C:\\bad\0dir")).is_err());
+        assert!(validate_open_directory_path(&file).is_err());
+        assert!(validate_open_directory_path(&dir.path().join("missing")).is_err());
     }
 
     /// T1：request_elevation 真实 Win32 调用手动 gate 测试。

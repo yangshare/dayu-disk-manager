@@ -12,6 +12,7 @@ const mocks = vi.hoisted(() => ({
   expandNode: vi.fn(),
   revealNode: vi.fn(),
   listRecommended: vi.fn(),
+  openDirectory: vi.fn(),
   restartElevated: vi.fn(),
   takeStartupScanIntent: vi.fn(),
   cancelScan: vi.fn(),
@@ -26,6 +27,7 @@ vi.mock('../ipc/invoke', () => ({
     expandNode: mocks.expandNode,
     revealNode: mocks.revealNode,
     listRecommended: mocks.listRecommended,
+    openDirectory: mocks.openDirectory,
     restartElevated: mocks.restartElevated,
     takeStartupScanIntent: mocks.takeStartupScanIntent,
     cancelScan: mocks.cancelScan,
@@ -123,6 +125,7 @@ beforeEach(async () => {
   mocks.expandNode.mockReset().mockResolvedValue(page([]))
   mocks.revealNode.mockReset().mockResolvedValue([])
   mocks.listRecommended.mockReset().mockResolvedValue([])
+  mocks.openDirectory.mockReset().mockResolvedValue(undefined)
   mocks.restartElevated.mockReset().mockResolvedValue(true)
   mocks.takeStartupScanIntent.mockReset().mockResolvedValue(false)
   mocks.cancelScan.mockReset().mockResolvedValue(true)
@@ -390,5 +393,61 @@ describe('ScanView 缩进树表', () => {
     const pathSpan = row!.get('.path')
     expect(pathSpan.attributes('title')).toBe(longPath)
     expect(pathSpan.text()).toBe(longPath)
+  })
+
+  it('行内打开目录按钮调用 ipc.openDirectory 并传节点 path', async () => {
+    const root = node('C:\\Users', { childCount: 0 })
+    mocks.scanDrive.mockResolvedValueOnce(complete('s1', 'mft', [root]))
+    mocks.listRecommended.mockResolvedValueOnce([])
+    const wrapper = mount(ScanView)
+
+    await startScan(wrapper)
+    const btn = wrapper.get(`[data-testid="open-${eid('C:\\Users')}"]`)
+    expect(btn.attributes('title')).toBe('在资源管理器中打开')
+    expect(btn.attributes('aria-label')).toBe('打开目录')
+    await btn.trigger('click')
+    await flushPromises()
+
+    expect(mocks.openDirectory).toHaveBeenCalledWith('C:\\Users')
+  })
+
+  it('推荐迁移列表打开目录按钮调用 ipc.openDirectory', async () => {
+    const rec = node('C:\\Users\\me\\AppData', { depth: 2, matchedPreset: 'p1', autoMigrate: true })
+    mocks.scanDrive.mockResolvedValueOnce(complete('s1', 'mft', [node('C:\\Users', { childCount: 1 })]))
+    mocks.listRecommended.mockResolvedValueOnce([rec])
+    const wrapper = mount(ScanView)
+
+    await startScan(wrapper)
+    await wrapper.get(`[data-testid="open-rec-${eid(rec.path)}"]`).trigger('click')
+    await flushPromises()
+
+    expect(mocks.openDirectory).toHaveBeenCalledWith(rec.path)
+  })
+
+  it('打开目录失败时显示错误提示并保留扫描结果', async () => {
+    const root = node('C:\\Users', {})
+    mocks.openDirectory.mockRejectedValueOnce('访问被拒绝')
+    mocks.scanDrive.mockResolvedValueOnce(complete('s1', 'mft', [root]))
+    mocks.listRecommended.mockResolvedValueOnce([])
+    const wrapper = mount(ScanView)
+
+    await startScan(wrapper)
+    await wrapper.get(`[data-testid="open-${eid('C:\\Users')}"]`).trigger('click')
+    await flushPromises()
+
+    const notice = wrapper.get('[data-testid="open-error"]')
+    expect(notice.text()).toContain('无法打开目录')
+    expect(notice.text()).toContain('访问被拒绝')
+    expect(wrapper.find('tr.tree-row').exists()).toBe(true)
+  })
+
+  it('不可访问节点仍提供打开目录入口', async () => {
+    const inacc = node('C:\\locked', { accessState: 'inaccessible' })
+    mocks.scanDrive.mockResolvedValueOnce(complete('s1', 'mft', [inacc]))
+    mocks.listRecommended.mockResolvedValueOnce([])
+    const wrapper = mount(ScanView)
+
+    await startScan(wrapper)
+    expect(wrapper.find(`[data-testid="open-${eid('C:\\locked')}"]`).exists()).toBe(true)
   })
 })

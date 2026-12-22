@@ -707,6 +707,11 @@ fn take_startup_scan_intent_impl(state: &AppState) -> AppResult<bool> {
     Ok(intent)
 }
 
+#[tauri::command]
+pub fn open_directory(path: String) -> AppResult<()> {
+    crate::win32::open_directory(Path::new(&path))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1567,5 +1572,15 @@ mod tests {
             !*called.lock().unwrap(),
             "break_link 失败 source_changed=false 不应触发失效"
         );
+    }
+
+    #[test]
+    fn open_directory_rejects_empty_path() {
+        assert!(open_directory(String::new()).is_err());
+    }
+
+    #[test]
+    fn open_directory_rejects_relative_path() {
+        assert!(open_directory("relative\\dir".into()).is_err());
     }
 }

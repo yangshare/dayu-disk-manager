@@ -1,11 +1,12 @@
 <script setup lang="ts">
-import { computed, nextTick } from 'vue'
+import { computed, nextTick, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { useScanStore } from '../stores/scan'
+import { ipc } from '../ipc/invoke'
 import SizeCell from '../components/SizeCell.vue'
 import {
   FolderSearch, RefreshCw, ArrowRight, HardDrive, ShieldCheck, Clock3, Square, ChevronDown,
-  Link2, Sparkles, AlertTriangle, Info, LoaderCircle,
+  Link2, FolderOpen, Sparkles, AlertTriangle, Info, LoaderCircle,
 } from '@lucide/vue'
 import type { ScanItemStatus, TreeNode } from '../ipc/types'
 
@@ -25,6 +26,17 @@ type FlatRow = NodeRow | MoreRow
 
 const store = useScanStore()
 const router = useRouter()
+const openError = ref<string | null>(null)
+
+async function openDirectory(path: string) {
+  openError.value = null
+  try {
+    await ipc.openDirectory(path)
+  } catch (openDirError) {
+    const message = openDirError instanceof Error ? openDirError.message : String(openDirError)
+    openError.value = `无法打开目录：${message}`
+  }
+}
 
 // 节点 DOM 引用，用于 reveal() 定位后 scrollIntoView。
 const rowElements = new Map<string, HTMLElement>()
@@ -160,6 +172,7 @@ function encodeId(path: string): string {
     </header>
 
     <div v-if="store.error" class="notice notice-error">{{ store.error }}</div>
+    <div v-if="openError" class="notice notice-error" data-testid="open-error">{{ openError }}</div>
 
     <section v-if="!store.hasScanned" class="scan-empty">
       <div class="empty-icon"><FolderSearch :size="28" /></div>
@@ -218,9 +231,14 @@ function encodeId(path: string): string {
               <SizeCell :bytes="rec.sizeBytes" />
               <span v-if="rec.matchedPreset" class="muted">匹配预设：{{ rec.matchedPreset }}</span>
             </div>
-            <button class="button button-quiet" :data-testid="`reveal-${encodeId(rec.path)}`" @click="revealNode(rec.path)">
-              定位 <ArrowRight :size="14" />
-            </button>
+            <div class="recommended-actions">
+              <button class="button button-quiet" :data-testid="`open-rec-${encodeId(rec.path)}`" @click="openDirectory(rec.path)">
+                <FolderOpen :size="14" /> 打开目录
+              </button>
+              <button class="button button-quiet" :data-testid="`reveal-${encodeId(rec.path)}`" @click="revealNode(rec.path)">
+                定位 <ArrowRight :size="14" />
+              </button>
+            </div>
           </li>
         </ul>
       </section>
@@ -292,23 +310,34 @@ function encodeId(path: string): string {
                     </span>
                   </td>
                   <td>
-                    <button
-                      v-if="showMigrateAction(row.node)"
-                      class="button button-quiet"
-                      :data-testid="`migrate-${encodeId(row.node.path)}`"
-                      @click="migrate(row.node)"
-                    >
-                      {{ row.node.autoMigrate ? '一键迁移' : '自定义迁移' }}
-                      <ArrowRight :size="14" />
-                    </button>
-                    <button
-                      v-else-if="row.node.scanStatus && managedStatuses.has(row.node.scanStatus)"
-                      class="button button-secondary"
-                      @click="viewLinks"
-                    >
-                      <Link2 :size="14" /> 查看链接
-                    </button>
-                    <span v-else class="muted">—</span>
+                    <div class="row-actions">
+                      <button
+                        class="button button-quiet open-dir-button"
+                        :data-testid="`open-${encodeId(row.node.path)}`"
+                        title="在资源管理器中打开"
+                        aria-label="打开目录"
+                        @click="openDirectory(row.node.path)"
+                      >
+                        <FolderOpen :size="14" />
+                      </button>
+                      <button
+                        v-if="showMigrateAction(row.node)"
+                        class="button button-quiet"
+                        :data-testid="`migrate-${encodeId(row.node.path)}`"
+                        @click="migrate(row.node)"
+                      >
+                        {{ row.node.autoMigrate ? '一键迁移' : '自定义迁移' }}
+                        <ArrowRight :size="14" />
+                      </button>
+                      <button
+                        v-else-if="row.node.scanStatus && managedStatuses.has(row.node.scanStatus)"
+                        class="button button-secondary"
+                        @click="viewLinks"
+                      >
+                        <Link2 :size="14" /> 查看链接
+                      </button>
+                      <span v-else class="muted">—</span>
+                    </div>
                   </td>
                 </tr>
                 <tr v-else class="more-row" :data-testid="`more-${encodeId(row.parentPath)}`">
@@ -351,6 +380,9 @@ function encodeId(path: string): string {
 .recommended-name strong { color: var(--text-primary); font-size: 13px; }
 .path-inline { font-size: 11px; word-break: break-all; }
 .recommended-meta { display: flex; align-items: center; gap: 10px; color: var(--text-tertiary); font-size: 12px; }
+.recommended-actions { display: flex; align-items: center; gap: 8px; }
+.row-actions { display: flex; align-items: center; justify-content: flex-end; gap: 6px; white-space: nowrap; }
+.open-dir-button { padding: 0 9px; }
 
 .tree-row .cell-name { display: flex; align-items: flex-start; gap: 6px; min-width: 0; }
 .tree-row .indent-spacer { display: inline-block; flex-shrink: 0; }
