@@ -1457,56 +1457,81 @@ fn read_mft_bitmap_from_volume(
     let need_bytes = usize::try_from(record_count.div_ceil(8)).ok()?;
     match attr {
         MftBitmapAttr::Resident(bytes) => Some(bytes),
-        MftBitmapAttr::NonResident { runs, logical_size } => {
-            let want = usize::try_from(logical_size).ok()?.min(need_bytes);
-            if want == 0 {
-                return Some(Vec::new());
-            }
-            let bpc = volume_data.bytes_per_cluster as u64;
-            // 卷级 ReadFile 要求读取长度按扇区对齐，位图末尾可能只落在簇中间：
-            // 末段多读到扇区/簇边界（仍在该 run 的合法字节范围内）再截断。
-            let sector = volume_data.bytes_per_sector as u64;
-            if sector == 0 || bpc < sector || !bpc.is_multiple_of(sector) {
+        MftBitmapAttr::NonResident { runs, logical_size } => read_mft_bitmap_bytes(
+            &runs,
+            logical_size,
+            need_bytes,
+            volume_data.bytes_per_cluster as u64,
+            volume_data.bytes_per_sector as u64,
+            |offset, buf| read_volume_bytes_into(vol, offset, buf).ok(),
+        ),
+    }
+}
+
+/// 按 `$BITMAP` 的 Data Run 拼出最多 `need_bytes` 字节的位图。
+///
+/// 非驻留位图可能只包含 base record 的 extent（`$ATTRIBUTE_LIST` 把其余 extent
+/// 放进 extension record 时，runs 覆盖不满 logical size）：未覆盖的尾部会被截断，
+/// 而不是保留零填充，让上层按“位图未覆盖的记录一律视为在用”保守处理。
+///
+/// `read_into` 从卷偏移读入缓冲（测试可注入）。
+#[cfg(any(windows, test))]
+fn read_mft_bitmap_bytes(
+    runs: &[DataRun],
+    logical_size: u64,
+    need_bytes: usize,
+    bpc: u64,
+    sector: u64,
+    mut read_into: impl FnMut(u64, &mut [u8]) -> Option<()>,
+) -> Option<Vec<u8>> {
+    let want = usize::try_from(logical_size).ok()?.min(need_bytes);
+    if want == 0 {
+        return Some(Vec::new());
+    }
+    // 卷级 ReadFile 要求读取长度按扇区对齐，位图末尾可能只落在簇中间：
+    // 末段多读到扇区/簇边界（仍在该 run 的合法字节范围内）再截断。
+    if sector == 0 || bpc < sector || !bpc.is_multiple_of(sector) {
+        return None;
+    }
+    let mut out = vec![0u8; want];
+    let mut logical_pos: u64 = 0;
+    for run in runs {
+        if run.start_lcn < 0 {
+            return None;
+        }
+        let run_bytes = run.length_clusters.checked_mul(bpc)?;
+        let run_end = logical_pos.checked_add(run_bytes)?;
+        if logical_pos >= want as u64 {
+            break;
+        }
+        let copy_start = logical_pos as usize;
+        let copy_end = run_end.min(want as u64) as usize;
+        if copy_end > copy_start && run.start_lcn != 0 {
+            let in_run_start = copy_start as u64 - logical_pos;
+            let vol_offset = (run.start_lcn as u64)
+                .checked_mul(bpc)?
+                .checked_add(in_run_start)?;
+            let needed = (copy_end - copy_start) as u64;
+            let aligned = needed.div_ceil(sector) * sector;
+            if aligned <= needed {
+                read_into(vol_offset, &mut out[copy_start..copy_end])?;
+            } else if aligned <= run_bytes - in_run_start {
+                let mut tmp = vec![0u8; aligned as usize];
+                read_into(vol_offset, &mut tmp)?;
+                out[copy_start..copy_end].copy_from_slice(&tmp[..needed as usize]);
+            } else {
+                // 极端情况：run 长度不是扇区对齐（非法卷几何），放弃位图。
                 return None;
             }
-            let mut out = vec![0u8; want];
-            let mut logical_pos: u64 = 0;
-            for run in &runs {
-                if run.start_lcn < 0 {
-                    return None;
-                }
-                let run_bytes = run.length_clusters.checked_mul(bpc)?;
-                let run_end = logical_pos.checked_add(run_bytes)?;
-                if logical_pos >= want as u64 {
-                    break;
-                }
-                let copy_start = logical_pos as usize;
-                let copy_end = run_end.min(want as u64) as usize;
-                if copy_end > copy_start && run.start_lcn != 0 {
-                    let in_run_start = copy_start as u64 - logical_pos;
-                    let vol_offset = (run.start_lcn as u64)
-                        .checked_mul(bpc)?
-                        .checked_add(in_run_start)?;
-                    let needed = (copy_end - copy_start) as u64;
-                    let aligned = needed.div_ceil(sector) * sector;
-                    if aligned <= needed {
-                        read_volume_bytes_into(vol, vol_offset, &mut out[copy_start..copy_end])
-                            .ok()?;
-                    } else if aligned <= run_bytes - in_run_start {
-                        let mut tmp = vec![0u8; aligned as usize];
-                        read_volume_bytes_into(vol, vol_offset, &mut tmp).ok()?;
-                        out[copy_start..copy_end].copy_from_slice(&tmp[..needed as usize]);
-                    } else {
-                        // 极端情况：run 长度不是扇区对齐（非法卷几何），放弃位图。
-                        return None;
-                    }
-                }
-                // sparse（start_lcn == 0）：位图位为 0（未在用），保持零值。
-                logical_pos = run_end;
-            }
-            Some(out)
         }
+        // sparse（start_lcn == 0）：位图位为 0（未在用），保持零值。
+        logical_pos = run_end;
     }
+    // runs 未覆盖的尾部截断：让 used_clusters_from_bitmap / is_known_free 按
+    // “未覆盖 = 在用”保守处理，而不是把零填充误判为空闲记录而静默跳过。
+    let covered = logical_pos.min(want as u64) as usize;
+    out.truncate(covered);
+    Some(out)
 }
 
 /// 由 `$MFT::$BITMAP` 计算每个 MFT 簇是否至少包含一条在用记录。
@@ -2014,15 +2039,26 @@ enum ChunkItem {
     KnownFree,
 }
 
-fn parse_chunk(
+/// chunk 内每解析这么多条记录检查一次取消标记（由 `parse_chunk` 的 `should_stop` 提供）。
+const PARSE_CANCEL_CHECK_INTERVAL: u64 = 1024;
+
+/// 解析 `[start, end)` 的 MFT 记录；`should_stop` 返回 true 时提前返回 `None`。
+fn parse_chunk<S: FnMut() -> bool>(
     reader: &dyn RecordReader,
     start: u64,
     end: u64,
     bytes_per_sector: u32,
-) -> Vec<ChunkItem> {
+    mut should_stop: S,
+) -> Option<Vec<ChunkItem>> {
     let mut scratch: Vec<u8> = Vec::new();
     let mut items = Vec::with_capacity((end - start) as usize);
     for n in start..end {
+        if n > start
+            && (n - start).is_multiple_of(PARSE_CANCEL_CHECK_INTERVAL)
+            && should_stop()
+        {
+            return None;
+        }
         if reader.is_known_free(n) {
             items.push(ChunkItem::KnownFree);
             continue;
@@ -2042,7 +2078,7 @@ fn parse_chunk(
             Err(_) => items.push(ChunkItem::ParseError),
         }
     }
-    items
+    Some(items)
 }
 
 /// 枚举 `$MFT` 记录并聚合为 [`MftIndex`]。
@@ -2075,6 +2111,7 @@ pub fn enumerate_mft(
         .min(PARALLEL_MAX_THREADS);
 
     if record_count >= PARALLEL_ENUM_THRESHOLD && thread_count > 1 {
+        use std::sync::atomic::{AtomicBool, Ordering};
         let batch_records = PARALLEL_CHUNK_RECORDS * thread_count as u64;
         let mut batch_start = 0u64;
         while batch_start < record_count {
@@ -2090,23 +2127,54 @@ pub fn enumerate_mft(
                 s = e;
             }
             // 每个 chunk 一个 scoped 线程（最后一个由主线程自己处理），chunk 内顺序解析。
+            // 主线程解析期间每 PARSE_CANCEL_CHECK_INTERVAL 条检查一次 cancel；解析完自身
+            // chunk 后轮询 worker 完成状态并继续把 cancel 写入 stop_flag，worker 同样按
+            // 检查间隔提前退出——取消延迟从“整批解析完”降到约一个检查间隔。
+            let stop_flag = AtomicBool::new(false);
+            let mut cancelled = false;
             let mut results: Vec<Vec<ChunkItem>> = Vec::with_capacity(starts.len());
             std::thread::scope(|scope| {
-                let mut handles = Vec::new();
                 let mut chunks = starts.into_iter();
-                if let Some((s, e)) = chunks.next() {
-                    let rest: Vec<(u64, u64)> = chunks.collect();
-                    for (s2, e2) in rest {
-                        handles.push(
-                            scope.spawn(move || parse_chunk(reader, s2, e2, bytes_per_sector)),
-                        );
+                let Some((s, e)) = chunks.next() else {
+                    return;
+                };
+                let stop_ref = &stop_flag;
+                let handles: Vec<_> = chunks
+                    .map(|(s2, e2)| {
+                        scope.spawn(move || {
+                            parse_chunk(reader, s2, e2, bytes_per_sector, || {
+                                stop_ref.load(Ordering::Relaxed)
+                            })
+                        })
+                    })
+                    .collect();
+                let main_items = parse_chunk(reader, s, e, bytes_per_sector, || {
+                    let now_cancelled = cancel();
+                    if now_cancelled {
+                        stop_flag.store(true, Ordering::Relaxed);
                     }
-                    results.push(parse_chunk(reader, s, e, bytes_per_sector));
-                    for handle in handles {
-                        results.push(handle.join().expect("MFT 解析线程 panic"));
+                    now_cancelled
+                });
+                while !handles.iter().all(|handle| handle.is_finished()) {
+                    if cancel() {
+                        stop_flag.store(true, Ordering::Relaxed);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                match main_items {
+                    Some(items) => results.push(items),
+                    None => cancelled = true,
+                }
+                for handle in handles {
+                    match handle.join().expect("MFT 解析线程 panic") {
+                        Some(items) => results.push(items),
+                        None => cancelled = true,
                     }
                 }
             });
+            if cancelled {
+                return Err(MftError::Cancelled);
+            }
 
             let mut next_n = batch_start;
             for items in results {
@@ -3531,6 +3599,52 @@ mod tests {
     }
 
     #[test]
+    fn enumeration_parallel_cancels_within_chunk() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingSliceReader {
+            bytes: Vec<u8>,
+            slices: AtomicUsize,
+        }
+        impl RecordReader for CountingSliceReader {
+            fn read(&self, requested_record: u64) -> Result<RawFileRecord, MftError> {
+                Ok(RawFileRecord {
+                    file_reference: requested_record,
+                    bytes: self.bytes.clone(),
+                })
+            }
+            fn record_slice(&self, _requested_record: u64) -> Option<&[u8]> {
+                self.slices.fetch_add(1, Ordering::Relaxed);
+                Some(&self.bytes)
+            }
+        }
+
+        let reader = CountingSliceReader {
+            bytes: build_minimal_file_record(0, (5u64 << 48) | 5u64, "f", 1),
+            slices: AtomicUsize::new(0),
+        };
+        let total = PARALLEL_ENUM_THRESHOLD + 64;
+        let vd = test_volume_data(total);
+        let mut calls = 0u64;
+        let err = enumerate_mft(
+            &reader,
+            vd,
+            &mut || {
+                calls += 1;
+                calls >= 2
+            },
+            &mut |_| {},
+        )
+        .unwrap_err();
+        assert!(matches!(err, MftError::Cancelled));
+        let slices = reader.slices.load(Ordering::Relaxed) as u64;
+        assert!(
+            slices < total,
+            "取消应在 chunk 内及时生效，而不是解析完整批: slices={slices} total={total}"
+        );
+    }
+
+    #[test]
     fn enumeration_excessive_errors_threshold() {
         let mut records = HashMap::new();
         // 256 records: first 150 are bad/missing -> >50% and >100 skipped
@@ -3826,6 +3940,53 @@ mod tests {
         // 位图只覆盖 8 条记录时，超出覆盖范围的簇（记录 8-11）保守视为 used。
         let used_short = used_clusters_from_bitmap(&bitmap[..1], 12, 4);
         assert_eq!(used_short, vec![true, true, true]);
+    }
+
+    #[test]
+    fn read_mft_bitmap_bytes_truncates_uncovered_tail() {
+        // runs 只覆盖 512 字节，而 logical size / need_bytes 需要 600 字节：
+        // 未覆盖的尾部必须被截断（而不是保留零填充），上层才能把未覆盖记录
+        // 按“在用”处理，避免把零误判成空闲记录。
+        let runs = vec![DataRun {
+            start_lcn: 10,
+            length_clusters: 1,
+        }];
+        let bitmap = read_mft_bitmap_bytes(&runs, 600, 600, 512, 512, |offset, buf| {
+            assert_eq!(offset, 10 * 512);
+            buf.fill(0xFF);
+            Some(())
+        })
+        .expect("部分覆盖应返回截断后的位图");
+        assert_eq!(bitmap.len(), 512);
+        // 5000 条记录、每簇 4 条：位图覆盖前 4096 条，之后的簇必须保守标记 used。
+        let used = used_clusters_from_bitmap(&bitmap, 5000, 4);
+        assert_eq!(used.len(), 1250);
+        assert!(used[0]);
+        assert!(
+            *used.last().unwrap(),
+            "位图未覆盖的记录必须保守视为在用"
+        );
+    }
+
+    #[test]
+    fn read_mft_bitmap_bytes_reads_sector_aligned_tail() {
+        // needed = 300 非扇区对齐：多读 512 字节到临时缓冲后截断回 300。
+        let runs = vec![DataRun {
+            start_lcn: 7,
+            length_clusters: 1,
+        }];
+        let bitmap = read_mft_bitmap_bytes(&runs, 300, 300, 512, 512, |offset, buf| {
+            assert_eq!(offset, 7 * 512);
+            assert_eq!(buf.len(), 512);
+            for (i, b) in buf.iter_mut().enumerate() {
+                *b = (i % 251) as u8;
+            }
+            Some(())
+        })
+        .expect("对齐尾段应读取成功");
+        assert_eq!(bitmap.len(), 300);
+        assert_eq!(bitmap[0], 0);
+        assert_eq!(bitmap[299], (299 % 251) as u8);
     }
 
     #[test]
