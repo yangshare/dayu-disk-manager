@@ -1186,6 +1186,9 @@ impl HelperLauncher for Win32HelperLauncher {
                         }
                         drop(listener);
                         let mut s = stream;
+                        // Windows 的 accept 继承 listener 的非阻塞标志；必须显式恢复阻塞模式，
+                        // 否则 set_read_timeout(SO_RCVTIMEO) 不生效且 read 立即返回 WSAEWOULDBLOCK。
+                        let _ = s.set_nonblocking(false);
                         let _ = s.set_nodelay(true);
                         if let Err(msg) =
                             complete_host_handshake(&mut s, &token, Duration::from_secs(15))
