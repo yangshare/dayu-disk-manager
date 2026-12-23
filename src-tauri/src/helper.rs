@@ -59,14 +59,15 @@ pub enum HelperScanOutcome {
     Failed { error: ScanFailurePayload },
 }
 
-/// 注意：FastScanUnavailable 用结构体变体 `{ reason }`，避免与内层
-/// FastScanFailure 的 `#[serde(tag = "kind")]` 产生重复 `kind` 字段。
+/// 注意：内部标签（tag = "kind"）枚举的所有非单元变体都必须用结构体变体 `{ ... }`，
+/// 既避免 FastScanUnavailable 与内层 FastScanFailure 的 `kind` 键冲突，也避免
+/// Other(String) 这类 newtype 变体在 serde 内部标签下直接报 "cannot serialize ... into newtype variant"。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ScanFailurePayload {
     Cancelled,
     FastScanUnavailable { reason: FastScanFailure },
-    Other(String),
+    Other { message: String },
 }
 
 impl From<ScanDriveError> for ScanFailurePayload {
@@ -76,9 +77,9 @@ impl From<ScanDriveError> for ScanFailurePayload {
             ScanDriveError::FastScanFailure(f) => {
                 ScanFailurePayload::FastScanUnavailable { reason: f }
             }
-            ScanDriveError::NeedsElevation => {
-                ScanFailurePayload::Other("需要提权".to_string())
-            }
+            ScanDriveError::NeedsElevation => ScanFailurePayload::Other {
+                message: "需要提权".to_string(),
+            },
         }
     }
 }
@@ -466,9 +467,9 @@ fn handle_host_message(
                         &HelperToHost::ScanResult {
                             request_id,
                             outcome: HelperScanOutcome::Failed {
-                                error: ScanFailurePayload::Other(
-                                    "上一个扫描任务未在 2 秒内结束".to_string(),
-                                ),
+                                error: ScanFailurePayload::Other {
+                                    message: "上一个扫描任务未在 2 秒内结束".to_string(),
+                                },
                             },
                         },
                     );
@@ -532,7 +533,9 @@ fn handle_host_message(
                         &HelperToHost::ScanResult {
                             request_id,
                             outcome: HelperScanOutcome::Failed {
-                                error: ScanFailurePayload::Other(format!("启动扫描线程失败: {e}")),
+                                error: ScanFailurePayload::Other {
+                                    message: format!("启动扫描线程失败: {e}"),
+                                },
                             },
                         },
                     );
@@ -1646,6 +1649,30 @@ mod frame_tests {
         let v = serde_json::to_value(&scan).unwrap();
         assert_eq!(v["kind"], "scan");
         assert_eq!(v["request_id"], 1);
+    }
+
+    #[test]
+    fn scan_failure_other_serializes_and_roundtrips() {
+        let outcome = HelperToHost::ScanResult {
+            request_id: 3,
+            outcome: HelperScanOutcome::Failed {
+                error: ScanFailurePayload::Other {
+                    message: "需要提权".to_string(),
+                },
+            },
+        };
+        let bytes = encode_frame(&outcome).expect("Other 消息必须可序列化");
+        let mut cursor = io::Cursor::new(bytes);
+        let decoded: HelperToHost = read_frame(&mut cursor).expect("Other 消息必须可反序列化");
+        assert!(matches!(
+            decoded,
+            HelperToHost::ScanResult {
+                outcome: HelperScanOutcome::Failed {
+                    error: ScanFailurePayload::Other { .. }
+                },
+                ..
+            }
+        ));
     }
 }
 

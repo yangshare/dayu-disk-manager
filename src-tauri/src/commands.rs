@@ -211,11 +211,13 @@ async fn scan_drive_impl(
     }
 
     let engine = state.scan_engine.clone();
+    let helper_mgr = state.helper_manager.clone();
     let task_cancel = cancel.clone();
     let task_result = tauri::async_runtime::spawn_blocking(move || {
-        engine.run(
+        run_scan_dispatch(
             mode,
-            'C',
+            engine,
+            helper_mgr,
             cfg,
             migrations,
             excluded_paths,
@@ -281,6 +283,202 @@ async fn scan_drive_impl(
             Err(AppError::Cancelled)
         }
         Err(e) => Err(e),
+    }
+}
+
+enum HelperScanAttempt {
+    Complete(Box<scanner::ScanOutcome>),
+    Cancelled,
+    FastScanUnavailable(FastScanFailure),
+    Failed,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_helper_scan_sync(
+    mgr: &crate::helper::HelperManager,
+    conn: &Arc<crate::helper::HelperConnection>,
+    cfg: Config,
+    migrations: Vec<Migration>,
+    excluded_paths: Vec<String>,
+    cancel: Arc<AtomicBool>,
+    emit_progress: Arc<dyn Fn(ScanProgressEvent) + Send + Sync>,
+) -> HelperScanAttempt {
+    use crate::helper::{HelperCallError, HelperScanOutcome, ScanFailurePayload};
+
+    let res = conn.run_scan(cfg, migrations, excluded_paths, cancel.clone(), emit_progress);
+    match res {
+        Ok(HelperScanOutcome::Complete { store, diagnostics }) => {
+            if cancel.load(Ordering::Relaxed) {
+                return HelperScanAttempt::Cancelled;
+            }
+            HelperScanAttempt::Complete(Box::new(scanner::ScanOutcome {
+                store: Arc::new(store),
+                diagnostics,
+            }))
+        }
+        Ok(HelperScanOutcome::Failed { error }) => {
+            if cancel.load(Ordering::Relaxed) {
+                return HelperScanAttempt::Cancelled;
+            }
+            match error {
+                ScanFailurePayload::Cancelled => HelperScanAttempt::Cancelled,
+                ScanFailurePayload::FastScanUnavailable { reason } => {
+                    HelperScanAttempt::FastScanUnavailable(reason)
+                }
+                ScanFailurePayload::Other { message } => {
+                    log::warn!("[dayu] helper 扫描失败，本次降级文件系统扫描: {message}");
+                    mgr.invalidate_connection(conn, true);
+                    HelperScanAttempt::Failed
+                }
+            }
+        }
+        Err(HelperCallError::CancelledByUser) => {
+            if conn.is_closed() {
+                mgr.invalidate_connection(conn, false);
+            }
+            HelperScanAttempt::Cancelled
+        }
+        Err(HelperCallError::Disconnected | HelperCallError::WriteFailed(_)) => {
+            if cancel.load(Ordering::Relaxed) {
+                mgr.invalidate_connection(conn, false);
+                return HelperScanAttempt::Cancelled;
+            }
+            log::warn!("[dayu] helper 扫描中途连接断开，本次降级文件系统扫描");
+            mgr.invalidate_connection(conn, true);
+            HelperScanAttempt::Failed
+        }
+    }
+}
+
+/// 扫描分流（运行在 spawn_blocking 线程内，不跨 await 持有锁）：
+/// 1. Filesystem 或主进程已提权 -> 本地 engine.run；
+/// 2. 已有存活 Ready helper -> 下发 helper 扫描（失败本地 Filesystem 兜底）；
+/// 3. mode == Mft（后台自动重扫）无存活 helper -> 不弹 UAC，本地 Filesystem；
+/// 4. mode == Auto（用户手动点击）无存活 helper -> 拉 helper（最多弹 1 次 UAC），取消/失败均本地降级。
+#[allow(clippy::too_many_arguments)]
+fn run_scan_dispatch(
+    mode: ScanMode,
+    engine: Arc<dyn scanner::ScanEngine>,
+    helper_mgr: Arc<crate::helper::HelperManager>,
+    cfg: Config,
+    migrations: Vec<Migration>,
+    excluded_paths: Vec<String>,
+    cancel: Arc<AtomicBool>,
+    emit_progress: Arc<dyn Fn(ScanProgressEvent) + Send + Sync>,
+) -> Result<scanner::ScanOutcome, ScanDriveError> {
+    use crate::helper::ManualLaunchOutcome;
+
+    if mode == ScanMode::Filesystem || helper_mgr.is_elevated() {
+        return engine.run(
+            mode,
+            'C',
+            cfg,
+            migrations,
+            excluded_paths,
+            cancel,
+            emit_progress,
+        );
+    }
+
+    if cancel.load(Ordering::Relaxed) {
+        return Err(ScanDriveError::Cancelled);
+    }
+
+    if let Some(conn) = helper_mgr.get_ready_connection() {
+        return match try_helper_scan_sync(
+            &helper_mgr,
+            &conn,
+            cfg.clone(),
+            migrations.clone(),
+            excluded_paths.clone(),
+            cancel.clone(),
+            emit_progress.clone(),
+        ) {
+            HelperScanAttempt::Complete(outcome) => Ok(*outcome),
+            HelperScanAttempt::Cancelled => Err(ScanDriveError::Cancelled),
+            HelperScanAttempt::FastScanUnavailable(reason) => {
+                Err(ScanDriveError::FastScanFailure(reason))
+            }
+            HelperScanAttempt::Failed => {
+                if cancel.load(Ordering::Relaxed) {
+                    Err(ScanDriveError::Cancelled)
+                } else {
+                    engine.run(
+                        ScanMode::Filesystem,
+                        'C',
+                        cfg,
+                        migrations,
+                        excluded_paths,
+                        cancel,
+                        emit_progress,
+                    )
+                }
+            }
+        };
+    }
+
+    if mode == ScanMode::Mft {
+        log::info!("扫描: 无存活 helper 的后台 MFT 请求，静默使用本地文件系统扫描");
+        return engine.run(
+            ScanMode::Filesystem,
+            'C',
+            cfg,
+            migrations,
+            excluded_paths,
+            cancel,
+            emit_progress,
+        );
+    }
+
+    match helper_mgr.launch_for_manual_scan(&cancel) {
+        ManualLaunchOutcome::Ready(conn) => {
+            match try_helper_scan_sync(
+                &helper_mgr,
+                &conn,
+                cfg.clone(),
+                migrations.clone(),
+                excluded_paths.clone(),
+                cancel.clone(),
+                emit_progress.clone(),
+            ) {
+                HelperScanAttempt::Complete(outcome) => Ok(*outcome),
+                HelperScanAttempt::Cancelled => Err(ScanDriveError::Cancelled),
+                HelperScanAttempt::FastScanUnavailable(reason) => {
+                    Err(ScanDriveError::FastScanFailure(reason))
+                }
+                HelperScanAttempt::Failed => {
+                    if cancel.load(Ordering::Relaxed) {
+                        Err(ScanDriveError::Cancelled)
+                    } else {
+                        engine.run(
+                            ScanMode::Filesystem,
+                            'C',
+                            cfg,
+                            migrations,
+                            excluded_paths,
+                            cancel,
+                            emit_progress,
+                        )
+                    }
+                }
+            }
+        }
+        ManualLaunchOutcome::Declined | ManualLaunchOutcome::Failed => {
+            if cancel.load(Ordering::Relaxed) {
+                Err(ScanDriveError::Cancelled)
+            } else {
+                engine.run(
+                    ScanMode::Filesystem,
+                    'C',
+                    cfg,
+                    migrations,
+                    excluded_paths,
+                    cancel,
+                    emit_progress,
+                )
+            }
+        }
+        ManualLaunchOutcome::CancelledByLocal => Err(ScanDriveError::Cancelled),
     }
 }
 
@@ -1823,5 +2021,558 @@ mod tests {
     #[test]
     fn open_directory_rejects_relative_path() {
         assert!(open_directory("relative\\dir".into()).is_err());
+    }
+}
+
+#[cfg(test)]
+mod helper_dispatch_tests {
+    use super::*;
+    use crate::helper::{
+        run_helper_loop_with_token, HelperConnection, HelperLaunchError, HelperLauncher,
+        HelperLoopExit, HelperManager, HelperScanner, HelperSessionKind,
+    };
+    use crate::models::{AccessState, RootFileSummary, ScanDiagnostics, TreeNode};
+    use crate::scanner::{ScanEngine, ScanOutcome};
+    use std::collections::{HashMap, VecDeque};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::{Mutex, RwLock};
+    use std::thread;
+    use std::time::Duration;
+
+    fn make_tree_store(scan_id: &str, source: ScanSource) -> Arc<TreeStore> {
+        let mut nodes = HashMap::new();
+        nodes.insert(
+            r"c:\a".to_string(),
+            TreeNode {
+                path: r"C:\A".into(),
+                display_name: "A".into(),
+                size_bytes: 100,
+                linked_target_size_bytes: None,
+                file_count: 1,
+                dir_count: 1,
+                depth: 1,
+                is_reparse: false,
+                reparse_tag: None,
+                is_junction: false,
+                access_state: AccessState::Accessible,
+                matched_preset: None,
+                category: None,
+                auto_migrate: false,
+                scan_status: None,
+                migration_id: None,
+                child_count: 0,
+                filtered_child_count: 0,
+            },
+        );
+        let mut children = HashMap::new();
+        children.insert("c:".to_string(), vec![r"c:\a".to_string()]);
+        let mut parent = HashMap::new();
+        parent.insert(r"c:\a".to_string(), "c:".to_string());
+        Arc::new(TreeStore::from_parts(
+            scan_id.into(),
+            source,
+            RootFileSummary {
+                direct_file_size_bytes: 10,
+                direct_file_count: 1,
+                system_metadata_size_bytes: None,
+                total_known_size_bytes: 110,
+                incomplete: source != ScanSource::Mft,
+            },
+            nodes,
+            children,
+            parent,
+            vec![r"c:\a".to_string()],
+            1,
+            vec![],
+        ))
+    }
+
+    fn diag() -> ScanDiagnostics {
+        ScanDiagnostics {
+            scanned_records: 10,
+            scanned_dirs: 1,
+            scanned_files: 1,
+            skipped_records: 0,
+            orphan_entries: 0,
+            hard_link_entries: 0,
+            unresolved_extensions: 0,
+        }
+    }
+
+    struct ScriptedEngine {
+        calls: Mutex<Vec<ScanMode>>,
+        results: Mutex<VecDeque<Result<ScanOutcome, ScanDriveError>>>,
+    }
+
+    impl ScriptedEngine {
+        fn new(results: Vec<Result<ScanOutcome, ScanDriveError>>) -> Arc<Self> {
+            Arc::new(Self {
+                calls: Mutex::new(Vec::new()),
+                results: Mutex::new(results.into()),
+            })
+        }
+
+        fn modes(&self) -> Vec<ScanMode> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    impl ScanEngine for ScriptedEngine {
+        fn run(
+            &self,
+            mode: ScanMode,
+            _root_drive: char,
+            _cfg: Config,
+            _migrations: Vec<Migration>,
+            _excluded_paths: Vec<String>,
+            _cancel: Arc<AtomicBool>,
+            _on_progress: Arc<dyn Fn(ScanProgressEvent) + Send + Sync>,
+        ) -> Result<ScanOutcome, ScanDriveError> {
+            self.calls.lock().unwrap().push(mode);
+            self.results
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("ScriptedEngine 结果队列耗尽")
+        }
+    }
+
+    enum LaunchReply {
+        Ready(Arc<HelperConnection>),
+        Cancelled,
+        Failed(String),
+    }
+
+    struct StubLauncher {
+        calls: std::sync::atomic::AtomicUsize,
+        replies: Mutex<VecDeque<LaunchReply>>,
+        on_launch: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    }
+
+    impl StubLauncher {
+        fn new(replies: Vec<LaunchReply>) -> Arc<Self> {
+            Arc::new(Self {
+                calls: std::sync::atomic::AtomicUsize::new(0),
+                replies: Mutex::new(replies.into()),
+                on_launch: Mutex::new(None),
+            })
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.load(Ordering::Relaxed)
+        }
+    }
+
+    impl HelperLauncher for StubLauncher {
+        fn launch(&self) -> Result<Arc<HelperConnection>, HelperLaunchError> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            if let Some(hook) = self.on_launch.lock().unwrap().clone() {
+                hook();
+            }
+            match self.replies.lock().unwrap().pop_front().expect("StubLauncher 回复耗尽") {
+                LaunchReply::Ready(c) => Ok(c),
+                LaunchReply::Cancelled => Err(HelperLaunchError::Cancelled),
+                LaunchReply::Failed(m) => Err(HelperLaunchError::Failed(m)),
+            }
+        }
+    }
+
+    fn spawn_fake_helper(
+        scanner: Arc<dyn HelperScanner>,
+        idle_timeout: Duration,
+    ) -> (Arc<HelperConnection>, thread::JoinHandle<HelperLoopExit>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = thread::spawn(move || {
+            let s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            run_helper_loop_with_token(
+                s,
+                "disp-tok".to_string(),
+                scanner,
+                0,
+                idle_timeout,
+                Duration::from_secs(3),
+            )
+        });
+        let (mut host, _) = listener.accept().unwrap();
+        drop(listener);
+        crate::helper::complete_host_handshake(&mut host, "disp-tok", Duration::from_secs(3)).unwrap();
+        let conn = crate::helper::HelperConnection::from_authenticated_stream(host, None);
+        (conn, srv)
+    }
+
+    struct FixedMftScanner {
+        fail_with_other: bool,
+        fast_fail: bool,
+    }
+
+    impl HelperScanner for FixedMftScanner {
+        fn run_mft(
+            &self,
+            _cfg: Config,
+            _migrations: Vec<Migration>,
+            _excluded_paths: Vec<String>,
+            cancel: Arc<AtomicBool>,
+            on_progress: Arc<dyn Fn(ScanProgressEvent) + Send + Sync>,
+        ) -> Result<(TreeStore, ScanDiagnostics), ScanDriveError> {
+            on_progress(ScanProgressEvent {
+                scanned_records: 3,
+                scanned_dirs: 0,
+                scanned_files: 0,
+                estimated_record_slots: 10,
+                current_phase: crate::models::CurrentPhase::ReadingMft,
+            });
+            if cancel.load(Ordering::Relaxed) {
+                return Err(ScanDriveError::Cancelled);
+            }
+            if self.fast_fail {
+                return Err(ScanDriveError::FastScanFailure(
+                    FastScanFailure::UnsupportedFilesystem { actual: "ReFS".into() },
+                ));
+            }
+            if self.fail_with_other {
+                return Err(ScanDriveError::NeedsElevation); // 映射为 Other("需要提权")
+            }
+            Ok(((*make_tree_store("helper-tree", ScanSource::Mft)).clone(), diag()))
+        }
+    }
+
+    fn state_with(
+        engine: Arc<dyn ScanEngine>,
+        helper_manager: Arc<HelperManager>,
+    ) -> AppState {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::new(dir.path()).unwrap();
+        let journal = crate::journal::Journal::new(dir.path().join("journal.jsonl")).unwrap();
+        let history = crate::history::History::new(dir.path().join("history.jsonl")).unwrap();
+        AppState {
+            store,
+            journal,
+            history,
+            cancel_token: Arc::new(Mutex::new(None)),
+            scan_cancel_token: Arc::new(Mutex::new(None)),
+            current_scan: Arc::new(RwLock::new(None)),
+            scan_engine: engine,
+            startup_scan_intent: Arc::new(Mutex::new(Some(false))),
+            helper_manager,
+        }
+    }
+
+    fn noop_progress() -> Arc<dyn Fn(ScanProgressEvent) + Send + Sync> {
+        Arc::new(|_| {})
+    }
+
+    fn ok_local(scan_id: &str) -> Result<ScanOutcome, ScanDriveError> {
+        Ok(ScanOutcome {
+            store: make_tree_store(scan_id, ScanSource::Filesystem),
+            diagnostics: diag(),
+        })
+    }
+
+    #[test]
+    fn elevated_host_runs_local_mft_without_launching_helper() {
+        let engine = ScriptedEngine::new(vec![Ok(ScanOutcome {
+            store: make_tree_store("local-mft", ScanSource::Mft),
+            diagnostics: diag(),
+        })]);
+        let launcher = StubLauncher::new(vec![]);
+        let mgr = Arc::new(HelperManager::with_launcher(launcher.clone(), Arc::new(|| true)));
+        let state = state_with(engine.clone(), mgr);
+
+        let res = tauri::async_runtime::block_on(scan_drive_impl(ScanMode::Auto, &state, noop_progress())).unwrap();
+        assert!(matches!(res, ScanDriveResult::Complete { ref snapshot } if snapshot.source == ScanSource::Mft && snapshot.scan_id == "local-mft"));
+        assert_eq!(launcher.calls(), 0);
+        assert_eq!(engine.modes(), vec![ScanMode::Auto]);
+    }
+
+    #[test]
+    fn first_auto_launches_once_and_reuses_helper_with_expandable_tree() {
+        let (conn, srv) = spawn_fake_helper(
+            Arc::new(FixedMftScanner { fail_with_other: false, fast_fail: false }),
+            Duration::from_secs(30),
+        );
+        let engine = ScriptedEngine::new(vec![]);
+        let launcher = StubLauncher::new(vec![LaunchReply::Ready(conn.clone())]);
+        let mgr = Arc::new(HelperManager::with_launcher(launcher.clone(), Arc::new(|| false)));
+        let state = state_with(engine.clone(), mgr.clone());
+
+        let r1 = tauri::async_runtime::block_on(scan_drive_impl(ScanMode::Auto, &state, noop_progress())).unwrap();
+        let (sid, src) = match r1 {
+            ScanDriveResult::Complete { snapshot } => (snapshot.scan_id, snapshot.source),
+            _ => panic!("期望 Complete"),
+        };
+        assert_eq!(src, ScanSource::Mft);
+        assert_eq!(sid, "helper-tree");
+
+        let page = expand_node_impl(&state, &sid, r"c:\", 0, 50).unwrap();
+        assert_eq!(page.total, 1);
+        assert_eq!(page.items[0].path, r"C:\A");
+        assert!(state.scan_cancel_token.lock().unwrap().is_none());
+
+        let r2 = tauri::async_runtime::block_on(scan_drive_impl(ScanMode::Auto, &state, noop_progress())).unwrap();
+        assert!(matches!(r2, ScanDriveResult::Complete { .. }));
+        assert_eq!(launcher.calls(), 1);
+        assert!(engine.modes().is_empty(), "MFT helper 成功时不应跑本地引擎");
+
+        mgr.invalidate_connection(&conn, false);
+        let _ = srv.join().unwrap();
+    }
+
+    #[test]
+    fn uac_declined_falls_back_to_filesystem_immediately_and_stops_prompting() {
+        let engine = ScriptedEngine::new(vec![ok_local("fs-1"), ok_local("fs-2"), ok_local("fs-3")]);
+        let launcher = StubLauncher::new(vec![LaunchReply::Cancelled]);
+        let mgr = Arc::new(HelperManager::with_launcher(launcher.clone(), Arc::new(|| false)));
+        let state = state_with(engine.clone(), mgr.clone());
+
+        let r1 = tauri::async_runtime::block_on(scan_drive_impl(ScanMode::Auto, &state, noop_progress())).unwrap();
+        assert!(matches!(r1, ScanDriveResult::Complete { ref snapshot } if snapshot.source == ScanSource::Filesystem));
+        assert_eq!(mgr.state_kind(), HelperSessionKind::Declined);
+
+        let _ = tauri::async_runtime::block_on(scan_drive_impl(ScanMode::Auto, &state, noop_progress())).unwrap();
+        let _ = tauri::async_runtime::block_on(scan_drive_impl(ScanMode::Mft, &state, noop_progress())).unwrap();
+        assert_eq!(launcher.calls(), 1);
+        assert_eq!(engine.modes(), vec![ScanMode::Filesystem, ScanMode::Filesystem, ScanMode::Filesystem]);
+        assert!(state.scan_cancel_token.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn mft_mode_without_live_helper_never_prompts_uac() {
+        let engine = ScriptedEngine::new(vec![ok_local("fs-auto")]);
+        let launcher = StubLauncher::new(vec![]);
+        let mgr = Arc::new(HelperManager::with_launcher(launcher.clone(), Arc::new(|| false)));
+        let state = state_with(engine.clone(), mgr);
+
+        let r = tauri::async_runtime::block_on(scan_drive_impl(ScanMode::Mft, &state, noop_progress())).unwrap();
+        assert!(matches!(r, ScanDriveResult::Complete { ref snapshot } if snapshot.source == ScanSource::Filesystem));
+        assert_eq!(launcher.calls(), 0);
+    }
+
+    #[test]
+    fn failed_launch_and_other_error_fallback_to_filesystem_and_cooldown_retries_on_auto() {
+        let engine_a = ScriptedEngine::new(vec![ok_local("fs-fail"), ok_local("fs-after")]);
+        let launcher_a = StubLauncher::new(vec![LaunchReply::Failed("timeout".into()), LaunchReply::Cancelled]);
+        let mgr_a = Arc::new(HelperManager::with_launcher(launcher_a.clone(), Arc::new(|| false)));
+        let state_a = state_with(engine_a, mgr_a.clone());
+
+        let r1 = tauri::async_runtime::block_on(scan_drive_impl(ScanMode::Auto, &state_a, noop_progress())).unwrap();
+        assert!(matches!(r1, ScanDriveResult::Complete { ref snapshot } if snapshot.source == ScanSource::Filesystem));
+        assert_eq!(mgr_a.state_kind(), HelperSessionKind::FailedCooldown);
+
+        let _ = tauri::async_runtime::block_on(scan_drive_impl(ScanMode::Auto, &state_a, noop_progress())).unwrap();
+        assert_eq!(launcher_a.calls(), 2, "FailedCooldown 后手动 Auto 应重试一次 launcher");
+        assert_eq!(mgr_a.state_kind(), HelperSessionKind::Declined);
+
+        let (conn_b, srv_b) = spawn_fake_helper(
+            Arc::new(FixedMftScanner { fail_with_other: true, fast_fail: false }),
+            Duration::from_secs(30),
+        );
+        let engine_b = ScriptedEngine::new(vec![ok_local("fs-other")]);
+        let launcher_b = StubLauncher::new(vec![LaunchReply::Ready(conn_b.clone())]);
+        let mgr_b = Arc::new(HelperManager::with_launcher(launcher_b.clone(), Arc::new(|| false)));
+        let state_b = state_with(engine_b, mgr_b.clone());
+
+        let rb = tauri::async_runtime::block_on(scan_drive_impl(ScanMode::Auto, &state_b, noop_progress())).unwrap();
+        assert!(matches!(rb, ScanDriveResult::Complete { ref snapshot } if snapshot.source == ScanSource::Filesystem));
+        assert_eq!(mgr_b.state_kind(), HelperSessionKind::FailedCooldown);
+        assert!(conn_b.is_closed(), "Failed 分支应清理掉当前 helper 连接");
+        let _ = srv_b.join().unwrap();
+    }
+
+    #[test]
+    fn helper_mid_scan_disconnect_falls_back_to_filesystem() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = thread::spawn(move || {
+            let s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            run_helper_loop_with_token(
+                s,
+                "disp-tok".into(),
+                Arc::new(FixedMftScanner { fail_with_other: false, fast_fail: false }),
+                0,
+                Duration::from_secs(30),
+                Duration::from_secs(3),
+            )
+        });
+        let (mut host, _) = listener.accept().unwrap();
+        drop(listener);
+        crate::helper::complete_host_handshake(&mut host, "disp-tok", Duration::from_secs(3)).unwrap();
+        let conn = crate::helper::HelperConnection::from_authenticated_stream(host, None);
+        conn.disconnect();
+        assert!(conn.is_closed());
+
+        let engine = ScriptedEngine::new(vec![ok_local("fs-dead")]);
+        let launcher = StubLauncher::new(vec![LaunchReply::Ready(conn.clone())]);
+        let mgr = Arc::new(HelperManager::with_launcher(launcher, Arc::new(|| false)));
+        let state = state_with(engine, mgr.clone());
+
+        let res = tauri::async_runtime::block_on(scan_drive_impl(ScanMode::Auto, &state, noop_progress())).unwrap();
+        assert!(matches!(res, ScanDriveResult::Complete { ref snapshot } if snapshot.source == ScanSource::Filesystem));
+        let _ = srv.join().unwrap();
+    }
+
+    #[test]
+    fn helper_fast_scan_unavailable_is_passed_to_frontend() {
+        let (conn, srv) = spawn_fake_helper(
+            Arc::new(FixedMftScanner { fail_with_other: false, fast_fail: true }),
+            Duration::from_secs(30),
+        );
+        let engine = ScriptedEngine::new(vec![]);
+        let launcher = StubLauncher::new(vec![LaunchReply::Ready(conn.clone())]);
+        let mgr = Arc::new(HelperManager::with_launcher(launcher, Arc::new(|| false)));
+        let state = state_with(engine.clone(), mgr.clone());
+
+        let res = tauri::async_runtime::block_on(scan_drive_impl(ScanMode::Auto, &state, noop_progress())).unwrap();
+        assert!(matches!(res, ScanDriveResult::FastScanUnavailable { reason: FastScanFailure::UnsupportedFilesystem { .. } }));
+        assert!(engine.modes().is_empty(), "FastScanUnavailable 由前端确认后再发 filesystem，后端不自动跑");
+        assert!(state.scan_cancel_token.lock().unwrap().is_none());
+
+        mgr.invalidate_connection(&conn, false);
+        let _ = srv.join().unwrap();
+    }
+
+    #[test]
+    fn cancel_scan_during_helper_scan_returns_cancelled_and_keeps_healthy_helper() {
+        struct CancellableSlowScanner;
+        impl HelperScanner for CancellableSlowScanner {
+            fn run_mft(&self, _: Config, _: Vec<Migration>, _: Vec<String>, cancel: Arc<AtomicBool>, _: Arc<dyn Fn(ScanProgressEvent) + Send + Sync>) -> Result<(TreeStore, ScanDiagnostics), ScanDriveError> {
+                let start = std::time::Instant::now();
+                while !cancel.load(Ordering::Relaxed) && start.elapsed() < Duration::from_secs(5) {
+                    thread::sleep(Duration::from_millis(15));
+                }
+                Err(ScanDriveError::Cancelled)
+            }
+        }
+        let (conn, srv) = spawn_fake_helper(Arc::new(CancellableSlowScanner), Duration::from_secs(30));
+        let launcher = StubLauncher::new(vec![LaunchReply::Ready(conn.clone())]);
+        let mgr = Arc::new(HelperManager::with_launcher(launcher, Arc::new(|| false)));
+        // 预热一次握手，把连接放入 Ready 槽位（不触发扫描）。
+        assert!(matches!(
+            mgr.launch_for_manual_scan(&Arc::new(AtomicBool::new(false))),
+            crate::helper::ManualLaunchOutcome::Ready(_)
+        ));
+
+        let state = Arc::new(state_with(ScriptedEngine::new(vec![]), mgr.clone()));
+        let state2 = state.clone();
+
+        let handle = thread::spawn(move || {
+            tauri::async_runtime::block_on(scan_drive_impl(ScanMode::Auto, &state2, noop_progress()))
+        });
+        for _ in 0..50 {
+            if state.scan_cancel_token.lock().unwrap().is_some() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(state.scan_cancel_token.lock().unwrap().as_ref().is_some());
+        if let Some(tok) = state.scan_cancel_token.lock().unwrap().as_ref() {
+            tok.store(true, Ordering::Relaxed);
+        }
+
+        let res = handle.join().unwrap();
+        assert!(matches!(res, Err(AppError::Cancelled)), "实际: {res:?}");
+        assert!(state.scan_cancel_token.lock().unwrap().is_none());
+        assert!(!conn.is_closed(), "正常响应 Cancel 的 helper 应保持连接可复用");
+        assert_eq!(mgr.state_kind(), HelperSessionKind::Ready);
+
+        mgr.invalidate_connection(&conn, false);
+        let _ = srv.join().unwrap();
+    }
+
+    #[test]
+    fn cancel_during_uac_window_returns_cancelled_and_shuts_down_launched_helper() {
+        let (conn, srv) = spawn_fake_helper(
+            Arc::new(FixedMftScanner { fail_with_other: false, fast_fail: false }),
+            Duration::from_secs(30),
+        );
+        let slot: Arc<Mutex<Option<Arc<AtomicBool>>>> = Arc::new(Mutex::new(None));
+        let slot_for_hook = slot.clone();
+        let launcher = StubLauncher::new(vec![LaunchReply::Ready(conn.clone())]);
+        *launcher.on_launch.lock().unwrap() = Some(Arc::new(move || {
+            if let Some(tok) = slot_for_hook.lock().unwrap().as_ref() {
+                tok.store(true, Ordering::Relaxed);
+            }
+        }));
+        let mgr = Arc::new(HelperManager::with_launcher(launcher, Arc::new(|| false)));
+        let mut state = state_with(ScriptedEngine::new(vec![]), mgr);
+        state.scan_cancel_token = slot;
+
+        let res = tauri::async_runtime::block_on(scan_drive_impl(ScanMode::Auto, &state, noop_progress()));
+        assert!(matches!(res, Err(AppError::Cancelled)), "UAC 期间取消应返回 Cancelled，实际: {res:?}");
+        assert!(state.scan_cancel_token.lock().unwrap().is_none());
+        assert!(conn.is_closed(), "UAC 期间已取消时，刚拉起的 helper 必须被立即 shutdown");
+        assert!(srv.join().is_ok(), "helper 收到 Shutdown 后应及时退出");
+    }
+
+    #[test]
+    fn uac_declined_during_cancel_window_returns_cancelled_not_filesystem() {
+        let slot: Arc<Mutex<Option<Arc<AtomicBool>>>> = Arc::new(Mutex::new(None));
+        let slot_for_hook = slot.clone();
+        let launcher = StubLauncher::new(vec![LaunchReply::Cancelled]);
+        *launcher.on_launch.lock().unwrap() = Some(Arc::new(move || {
+            if let Some(tok) = slot_for_hook.lock().unwrap().as_ref() {
+                tok.store(true, Ordering::Relaxed);
+            }
+        }));
+        let mgr = Arc::new(HelperManager::with_launcher(launcher, Arc::new(|| false)));
+        let mut state = state_with(ScriptedEngine::new(vec![]), mgr);
+        state.scan_cancel_token = slot;
+
+        let res = tauri::async_runtime::block_on(scan_drive_impl(ScanMode::Auto, &state, noop_progress()));
+        assert!(matches!(res, Err(AppError::Cancelled)), "实际: {res:?}");
+        assert!(state.scan_cancel_token.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn helper_stubborn_cancel_timeout_disconnects_and_sets_not_started() {
+        struct IgnoreCancelScanner;
+        impl HelperScanner for IgnoreCancelScanner {
+            fn run_mft(&self, _: Config, _: Vec<Migration>, _: Vec<String>, _: Arc<AtomicBool>, _: Arc<dyn Fn(ScanProgressEvent) + Send + Sync>) -> Result<(TreeStore, ScanDiagnostics), ScanDriveError> {
+                thread::sleep(Duration::from_secs(30));
+                Err(ScanDriveError::Cancelled)
+            }
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = thread::spawn(move || {
+            let s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            run_helper_loop_with_token(
+                s,
+                "disp-tok".into(),
+                Arc::new(IgnoreCancelScanner),
+                0,
+                Duration::from_secs(30),
+                Duration::from_secs(3),
+            )
+        });
+        let (mut host, _) = listener.accept().unwrap();
+        drop(listener);
+        crate::helper::complete_host_handshake(&mut host, "disp-tok", Duration::from_secs(3)).unwrap();
+        let conn = crate::helper::HelperConnection::from_authenticated_stream_with_grace(
+            host,
+            None,
+            Duration::from_millis(300),
+        );
+        let launcher = StubLauncher::new(vec![LaunchReply::Ready(conn.clone())]);
+        let mgr = Arc::new(HelperManager::with_launcher(launcher, Arc::new(|| false)));
+        assert!(matches!(
+            mgr.launch_for_manual_scan(&Arc::new(AtomicBool::new(false))),
+            crate::helper::ManualLaunchOutcome::Ready(_)
+        ));
+        let state = Arc::new(state_with(ScriptedEngine::new(vec![]), mgr.clone()));
+        let state2 = state.clone();
+
+        let handle = thread::spawn(move || {
+            tauri::async_runtime::block_on(scan_drive_impl(ScanMode::Auto, &state2, noop_progress()))
+        });
+        thread::sleep(Duration::from_millis(100));
+        if let Some(tok) = state.scan_cancel_token.lock().unwrap().as_ref() {
+            tok.store(true, Ordering::Relaxed);
+        }
+        let res = handle.join().unwrap();
+        assert!(matches!(res, Err(AppError::Cancelled)), "实际: {res:?}");
+        assert!(conn.is_closed(), "5s/超时未响应取消必须断开连接");
+        assert_eq!(mgr.state_kind(), HelperSessionKind::NotStarted, "断连后状态应清理为 NotStarted");
+        let _ = srv.join().unwrap();
     }
 }
