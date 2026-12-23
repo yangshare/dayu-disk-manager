@@ -1,0 +1,1167 @@
+//! 隐藏提权 MFT helper：协议编解码、helper 端循环、主进程 HelperManager。
+//!
+//! 本模块核心协议与状态机不依赖 Tauri 类型，可在普通权限下单测。
+
+use crate::models::{
+    Config, FastScanFailure, Migration, ScanDiagnostics, ScanProgressEvent,
+};
+use crate::scanner::{ScanDriveError, TreeStore};
+use serde::{Deserialize, Serialize};
+use std::io::{self, Read, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+/// 单帧最大字节数：64 MiB。
+pub const MAX_FRAME_BYTES: u32 = 64 * 1024 * 1024;
+
+/// 主进程 -> helper 指令（封闭白名单）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum HostToHelper {
+    Welcome,
+    Scan {
+        request_id: u64,
+        cfg: Config,
+        migrations: Vec<Migration>,
+        excluded_paths: Vec<String>,
+    },
+    Cancel {
+        request_id: u64,
+    },
+    Ping,
+    Shutdown,
+}
+
+/// helper -> 主进程消息。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum HelperToHost {
+    Hello { token: String },
+    Ready,
+    Progress {
+        request_id: u64,
+        event: ScanProgressEvent,
+    },
+    ScanResult {
+        request_id: u64,
+        outcome: HelperScanOutcome,
+    },
+    Pong,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum HelperScanOutcome {
+    Complete {
+        store: TreeStore,
+        diagnostics: ScanDiagnostics,
+    },
+    Failed { error: ScanFailurePayload },
+}
+
+/// 注意：FastScanUnavailable 用结构体变体 `{ reason }`，避免与内层
+/// FastScanFailure 的 `#[serde(tag = "kind")]` 产生重复 `kind` 字段。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ScanFailurePayload {
+    Cancelled,
+    FastScanUnavailable { reason: FastScanFailure },
+    Other(String),
+}
+
+impl From<ScanDriveError> for ScanFailurePayload {
+    fn from(err: ScanDriveError) -> Self {
+        match err {
+            ScanDriveError::Cancelled => ScanFailurePayload::Cancelled,
+            ScanDriveError::FastScanFailure(f) => {
+                ScanFailurePayload::FastScanUnavailable { reason: f }
+            }
+            ScanDriveError::NeedsElevation => {
+                ScanFailurePayload::Other("需要提权".to_string())
+            }
+        }
+    }
+}
+
+/// 帧编码：u32 小端长度 + UTF-8 JSON。
+pub fn encode_frame<T: Serialize>(value: &T) -> Result<Vec<u8>, String> {
+    let body = serde_json::to_vec(value).map_err(|e| format!("序列化帧失败: {e}"))?;
+    if body.len() > MAX_FRAME_BYTES as usize {
+        return Err(format!("帧长度 {} 超过上限 {}", body.len(), MAX_FRAME_BYTES));
+    }
+    let mut buf = Vec::with_capacity(4 + body.len());
+    buf.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    buf.extend_from_slice(&body);
+    Ok(buf)
+}
+
+/// 写入一帧并 flush。
+pub fn write_frame<W: Write, T: Serialize>(w: &mut W, value: &T) -> Result<(), String> {
+    let bytes = encode_frame(value)?;
+    w.write_all(&bytes).map_err(|e| format!("写帧失败: {e}"))?;
+    w.flush().map_err(|e| format!("flush 帧失败: {e}"))
+}
+
+/// 从流中读取一帧并反序列化。
+pub fn read_frame<R, T>(r: &mut R) -> Result<T, String>
+where
+    R: Read,
+    T: for<'de> Deserialize<'de>,
+{
+    let mut header = [0u8; 4];
+    match read_exact_or_eof(r, &mut header) {
+        Ok(false) => return Err("EOF".to_string()),
+        Ok(true) => {}
+        Err(e) => return Err(format!("读帧头失败: {e}")),
+    }
+    let len = u32::from_le_bytes(header);
+    if len > MAX_FRAME_BYTES {
+        return Err(format!("帧长度 {len} 超过上限 {MAX_FRAME_BYTES}"));
+    }
+    let mut body = vec![0u8; len as usize];
+    r.read_exact(&mut body)
+        .map_err(|e| format!("读帧体失败: {e}"))?;
+    serde_json::from_slice(&body).map_err(|e| format!("反序列化帧失败: {e}"))
+}
+
+fn read_exact_or_eof<R: Read>(r: &mut R, buf: &mut [u8]) -> io::Result<bool> {
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        match r.read(&mut buf[filled..]) {
+            Ok(0) => {
+                if filled == 0 {
+                    return Ok(false);
+                }
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "帧中途 EOF"));
+            }
+            Ok(n) => filled += n,
+            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(true)
+}
+
+use crate::models::ScanMode;
+use crate::scanner::{RealScanEngine, ScanEngine};
+use std::net::TcpStream;
+use std::sync::Mutex;
+use std::thread;
+use std::time::{Duration, Instant};
+
+const LOOP_POLL_TIMEOUT: Duration = Duration::from_millis(200);
+
+/// helper 扫描执行边界：生产用 `RealHelperScanner`，测试注入 mock。
+pub trait HelperScanner: Send + Sync {
+    fn run_mft(
+        &self,
+        cfg: Config,
+        migrations: Vec<Migration>,
+        excluded_paths: Vec<String>,
+        cancel: Arc<AtomicBool>,
+        on_progress: Arc<dyn Fn(ScanProgressEvent) + Send + Sync>,
+    ) -> Result<(TreeStore, ScanDiagnostics), ScanDriveError>;
+}
+
+/// 生产 helper 扫描器：固定 C 盘 MFT 只读扫描，不做迁移、不写业务文件。
+pub struct RealHelperScanner {
+    engine: Arc<dyn ScanEngine>,
+}
+
+impl RealHelperScanner {
+    pub fn new() -> Self {
+        Self {
+            engine: Arc::new(RealScanEngine),
+        }
+    }
+
+    pub fn with_engine(engine: Arc<dyn ScanEngine>) -> Self {
+        Self { engine }
+    }
+}
+
+impl HelperScanner for RealHelperScanner {
+    fn run_mft(
+        &self,
+        cfg: Config,
+        migrations: Vec<Migration>,
+        excluded_paths: Vec<String>,
+        cancel: Arc<AtomicBool>,
+        on_progress: Arc<dyn Fn(ScanProgressEvent) + Send + Sync>,
+    ) -> Result<(TreeStore, ScanDiagnostics), ScanDriveError> {
+        let result = self.engine.run(
+            ScanMode::Mft,
+            'C',
+            cfg,
+            migrations,
+            excluded_paths,
+            cancel.clone(),
+            on_progress,
+        );
+        if cancel.load(Ordering::Relaxed) {
+            return Err(ScanDriveError::Cancelled);
+        }
+        result.map(|outcome| {
+            let store = Arc::try_unwrap(outcome.store).unwrap_or_else(|arc| (*arc).clone());
+            (store, outcome.diagnostics)
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HelperLoopExit {
+    Shutdown,
+    Eof,
+    IoError,
+    IdleTimeout,
+    HandshakeFailed,
+}
+
+struct RunningScan {
+    request_id: u64,
+    cancel: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+    finished_rx: std::sync::mpsc::Receiver<()>,
+}
+
+fn lock_writer(writer: &Arc<Mutex<TcpStream>>) -> std::sync::MutexGuard<'_, TcpStream> {
+    writer.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn send_to_host(writer: &Arc<Mutex<TcpStream>>, msg: &HelperToHost) -> Result<(), String> {
+    let mut guard = lock_writer(writer);
+    write_frame(&mut *guard, msg)
+}
+
+/// 取消当前任务：仅在宽限期内真正结束才 join；超时直接分离，绝不卡死主循环。
+fn cancel_and_join_running(task: &mut Option<RunningScan>, grace: Duration) {
+    if let Some(mut running) = task.take() {
+        running.cancel.store(true, Ordering::Relaxed);
+        if running.finished_rx.recv_timeout(grace).is_ok() {
+            if let Some(h) = running.handle.take() {
+                let _ = h.join();
+            }
+        } else {
+            log::warn!(
+                "[mft-helper] 扫描任务未在 {:?} 内响应取消，直接分离线程退出",
+                grace
+            );
+        }
+    }
+}
+
+/// 从缓冲字节流弹出一帧完整 HostToHelper；不够一帧返回 Ok(None)。
+fn drain_one_host_frame(input_buf: &mut Vec<u8>) -> Result<Option<HostToHelper>, String> {
+    if input_buf.len() < 4 {
+        return Ok(None);
+    }
+    let len = u32::from_le_bytes([input_buf[0], input_buf[1], input_buf[2], input_buf[3]]);
+    if len > MAX_FRAME_BYTES {
+        return Err(format!("帧长度 {len} 超过上限 {MAX_FRAME_BYTES}"));
+    }
+    let total = 4 + len as usize;
+    if input_buf.len() < total {
+        return Ok(None);
+    }
+    let body: Vec<u8> = input_buf.drain(..total).skip(4).collect();
+    serde_json::from_slice(&body)
+        .map(Some)
+        .map_err(|e| format!("反序列化帧失败: {e}"))
+}
+
+/// 生产 helper 循环入口（握手超时 15s、空闲超时 45s）。
+pub fn run_helper_loop(
+    stream: TcpStream,
+    scanner: Arc<dyn HelperScanner>,
+    parent_pid: u32,
+) -> HelperLoopExit {
+    run_helper_loop_with_token(
+        stream,
+        String::new(),
+        scanner,
+        parent_pid,
+        Duration::from_secs(45),
+        Duration::from_secs(15),
+    )
+}
+
+pub fn run_helper_loop_with_token(
+    stream: TcpStream,
+    token: String,
+    scanner: Arc<dyn HelperScanner>,
+    _parent_pid: u32,
+    idle_timeout: Duration,
+    handshake_timeout: Duration,
+) -> HelperLoopExit {
+    let mut reader = match stream.try_clone() {
+        Ok(s) => s,
+        Err(e) => {
+            log::warn!("[mft-helper] try_clone socket 失败: {e}");
+            return HelperLoopExit::IoError;
+        }
+    };
+    if reader.set_read_timeout(Some(LOOP_POLL_TIMEOUT)).is_err() {
+        return HelperLoopExit::IoError;
+    }
+    let writer = Arc::new(Mutex::new(stream));
+
+    if send_to_host(&writer, &HelperToHost::Hello { token: token.clone() }).is_err() {
+        return HelperLoopExit::IoError;
+    }
+
+    let mut input_buf: Vec<u8> = Vec::new();
+    let mut temp_buf = [0u8; 16384];
+    let handshake_start = Instant::now();
+
+    loop {
+        match drain_one_host_frame(&mut input_buf) {
+            Ok(Some(msg)) => {
+                if matches!(msg, HostToHelper::Welcome) {
+                    break;
+                }
+                log::warn!("[mft-helper] 握手第一条消息不是 Welcome");
+                return HelperLoopExit::HandshakeFailed;
+            }
+            Ok(None) => {}
+            Err(e) => {
+                log::warn!("[mft-helper] 握手帧解析失败: {e}");
+                return HelperLoopExit::HandshakeFailed;
+            }
+        }
+        if handshake_start.elapsed() > handshake_timeout {
+            return HelperLoopExit::HandshakeFailed;
+        }
+        match reader.read(&mut temp_buf) {
+            Ok(0) => return HelperLoopExit::Eof,
+            Ok(n) => input_buf.extend_from_slice(&temp_buf[..n]),
+            Err(ref e)
+                if e.kind() == io::ErrorKind::WouldBlock
+                    || e.kind() == io::ErrorKind::TimedOut
+                    || e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => {
+                log::warn!("[mft-helper] 握手读取失败: {e}");
+                return HelperLoopExit::IoError;
+            }
+        }
+    }
+
+    if send_to_host(&writer, &HelperToHost::Ready).is_err() {
+        return HelperLoopExit::IoError;
+    }
+
+    let mut last_host_msg_at = Instant::now();
+    let mut current_task: Option<RunningScan> = None;
+
+    loop {
+        if let Some(task) = current_task.as_mut() {
+            let done = match task.finished_rx.try_recv() {
+                Ok(()) | Err(std::sync::mpsc::TryRecvError::Disconnected) => true,
+                Err(std::sync::mpsc::TryRecvError::Empty) => false,
+            };
+            if done {
+                if let Some(h) = task.handle.take() {
+                    let _ = h.join();
+                }
+                current_task = None;
+            }
+        }
+
+        if current_task.is_none() && last_host_msg_at.elapsed() > idle_timeout {
+            log::info!("[mft-helper] 空闲超过 {:?}，自动退出", idle_timeout);
+            cancel_and_join_running(&mut current_task, Duration::from_millis(500));
+            return HelperLoopExit::IdleTimeout;
+        }
+
+        loop {
+            match drain_one_host_frame(&mut input_buf) {
+                Ok(Some(msg)) => {
+                    last_host_msg_at = Instant::now();
+                    match handle_host_message(msg, &scanner, &writer, &mut current_task) {
+                        LoopControl::Continue => {}
+                        LoopControl::Break(exit) => {
+                            cancel_and_join_running(&mut current_task, Duration::from_millis(500));
+                            return exit;
+                        }
+                    }
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    log::warn!("[mft-helper] 帧解析错误: {e}");
+                    cancel_and_join_running(&mut current_task, Duration::from_millis(500));
+                    return HelperLoopExit::IoError;
+                }
+            }
+        }
+
+        match reader.read(&mut temp_buf) {
+            Ok(0) => {
+                cancel_and_join_running(&mut current_task, Duration::from_millis(500));
+                return HelperLoopExit::Eof;
+            }
+            Ok(n) => {
+                input_buf.extend_from_slice(&temp_buf[..n]);
+            }
+            Err(ref e)
+                if e.kind() == io::ErrorKind::WouldBlock
+                    || e.kind() == io::ErrorKind::TimedOut
+                    || e.kind() == io::ErrorKind::Interrupted =>
+            {}
+            Err(e) => {
+                log::info!("[mft-helper] 连接异常断开: {e}");
+                cancel_and_join_running(&mut current_task, Duration::from_millis(500));
+                return HelperLoopExit::IoError;
+            }
+        }
+    }
+}
+
+enum LoopControl {
+    Continue,
+    Break(HelperLoopExit),
+}
+
+fn handle_host_message(
+    msg: HostToHelper,
+    scanner: &Arc<dyn HelperScanner>,
+    writer: &Arc<Mutex<TcpStream>>,
+    current_task: &mut Option<RunningScan>,
+) -> LoopControl {
+    match msg {
+        HostToHelper::Ping => {
+            let _ = send_to_host(writer, &HelperToHost::Pong);
+            LoopControl::Continue
+        }
+        HostToHelper::Shutdown => LoopControl::Break(HelperLoopExit::Shutdown),
+        HostToHelper::Welcome => LoopControl::Continue,
+        HostToHelper::Cancel { request_id } => {
+            if let Some(task) = current_task.as_ref() {
+                if task.request_id == request_id {
+                    task.cancel.store(true, Ordering::Relaxed);
+                }
+            }
+            LoopControl::Continue
+        }
+        HostToHelper::Scan {
+            request_id,
+            cfg,
+            migrations,
+            excluded_paths,
+        } => {
+            if let Some(running) = current_task.as_ref() {
+                running.cancel.store(true, Ordering::Relaxed);
+            }
+            if let Some(mut old) = current_task.take() {
+                let finished = old
+                    .finished_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .is_ok();
+                if finished {
+                    if let Some(h) = old.handle.take() {
+                        let _ = h.join();
+                    }
+                }
+                if !finished {
+                    let _ = send_to_host(
+                        writer,
+                        &HelperToHost::ScanResult {
+                            request_id,
+                            outcome: HelperScanOutcome::Failed {
+                                error: ScanFailurePayload::Other(
+                                    "上一个扫描任务未在 2 秒内结束".to_string(),
+                                ),
+                            },
+                        },
+                    );
+                    return LoopControl::Continue;
+                }
+            }
+
+            let cancel = Arc::new(AtomicBool::new(false));
+            let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+            let scanner = Arc::clone(scanner);
+            let writer_for_worker = Arc::clone(writer);
+            let cancel_for_worker = cancel.clone();
+
+            let spawn_res = thread::Builder::new()
+                .name("mft-helper-scan".into())
+                .spawn(move || {
+                    let progress_writer = writer_for_worker.clone();
+                    let on_progress: Arc<dyn Fn(ScanProgressEvent) + Send + Sync> =
+                        Arc::new(move |event| {
+                            let _ = send_to_host(
+                                &progress_writer,
+                                &HelperToHost::Progress { request_id, event },
+                            );
+                        });
+                    let result = scanner.run_mft(
+                        cfg,
+                        migrations,
+                        excluded_paths,
+                        cancel_for_worker,
+                        on_progress,
+                    );
+                    let outcome = match result {
+                        Ok((store, diagnostics)) => HelperScanOutcome::Complete {
+                            store,
+                            diagnostics,
+                        },
+                        Err(err) => HelperScanOutcome::Failed {
+                            error: ScanFailurePayload::from(err),
+                        },
+                    };
+                    let _ = send_to_host(
+                        &writer_for_worker,
+                        &HelperToHost::ScanResult { request_id, outcome },
+                    );
+                    let _ = done_tx.send(());
+                });
+
+            match spawn_res {
+                Ok(handle) => {
+                    *current_task = Some(RunningScan {
+                        request_id,
+                        cancel,
+                        handle: Some(handle),
+                        finished_rx: done_rx,
+                    });
+                    LoopControl::Continue
+                }
+                Err(e) => {
+                    let _ = send_to_host(
+                        writer,
+                        &HelperToHost::ScanResult {
+                            request_id,
+                            outcome: HelperScanOutcome::Failed {
+                                error: ScanFailurePayload::Other(format!("启动扫描线程失败: {e}")),
+                            },
+                        },
+                    );
+                    LoopControl::Continue
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) mod test_support {
+    use super::*;
+    use crate::models::{
+        AccessState, PresetCategory, RootFileSummary, ScanMode, ScanSource, TreeNode,
+    };
+    use crate::scanner::{ScanEngine, ScanOutcome};
+    use std::collections::{HashMap, VecDeque};
+    use std::sync::Mutex;
+
+    pub fn test_config() -> Config {
+        serde_json::from_value(serde_json::json!({
+            "schemaVersion": 1,
+            "repository": "",
+            "scan": { "minSizeMb": 10, "excludePaths": [] },
+            "presets": []
+        }))
+        .expect("test config 反序列化失败")
+    }
+
+    pub fn test_diagnostics() -> ScanDiagnostics {
+        ScanDiagnostics {
+            scanned_records: 10,
+            scanned_dirs: 2,
+            scanned_files: 8,
+            skipped_records: 0,
+            orphan_entries: 0,
+            hard_link_entries: 0,
+            unresolved_extensions: 0,
+        }
+    }
+
+    pub fn test_node(path: &str, name: &str, depth: u32, size: u64) -> TreeNode {
+        TreeNode {
+            path: path.to_string(),
+            display_name: name.to_string(),
+            size_bytes: size,
+            linked_target_size_bytes: None,
+            file_count: 2,
+            dir_count: 1,
+            depth,
+            is_reparse: false,
+            reparse_tag: None,
+            is_junction: false,
+            access_state: AccessState::Accessible,
+            matched_preset: Some("p1".to_string()),
+            category: Some(PresetCategory::DevCache),
+            auto_migrate: false,
+            scan_status: None,
+            migration_id: None,
+            child_count: 1,
+            filtered_child_count: 1,
+        }
+    }
+
+    pub fn test_store(scan_id: &str, source: ScanSource) -> TreeStore {
+        let mut nodes = HashMap::new();
+        nodes.insert(r"c:\目录甲".to_string(), test_node(r"C:\目录甲", "目录甲", 1, 1024));
+        nodes.insert(
+            r"c:\目录甲\子目录".to_string(),
+            test_node(r"C:\目录甲\子目录", "子目录", 2, 512),
+        );
+        let mut children = HashMap::new();
+        children.insert(r"c:\".to_string(), vec![r"c:\目录甲".to_string()]);
+        children.insert(r"c:\目录甲".to_string(), vec![r"c:\目录甲\子目录".to_string()]);
+        let mut parent = HashMap::new();
+        parent.insert(r"c:\目录甲".to_string(), r"c:\".to_string());
+        parent.insert(r"c:\目录甲\子目录".to_string(), r"c:\目录甲".to_string());
+        TreeStore::from_parts(
+            scan_id.to_string(),
+            source,
+            RootFileSummary {
+                direct_file_size_bytes: 10,
+                direct_file_count: 1,
+                system_metadata_size_bytes: None,
+                total_known_size_bytes: 1546,
+                incomplete: source != ScanSource::Mft,
+            },
+            nodes,
+            children,
+            parent,
+            vec![r"c:\目录甲".to_string()],
+            1,
+            vec![r"c:\目录甲".to_string()],
+        )
+    }
+
+    pub fn arc_store(scan_id: &str, source: ScanSource) -> Arc<TreeStore> {
+        Arc::new(test_store(scan_id, source))
+    }
+
+    pub fn outcome(store: Arc<TreeStore>) -> Result<ScanOutcome, ScanDriveError> {
+        Ok(ScanOutcome {
+            store,
+            diagnostics: test_diagnostics(),
+        })
+    }
+
+    pub struct RecordingEngine {
+        pub modes: Mutex<Vec<ScanMode>>,
+        pub results: Mutex<VecDeque<Result<ScanOutcome, ScanDriveError>>>,
+    }
+
+    impl RecordingEngine {
+        pub fn new(results: Vec<Result<ScanOutcome, ScanDriveError>>) -> Self {
+            Self {
+                modes: Mutex::new(Vec::new()),
+                results: Mutex::new(results.into()),
+            }
+        }
+    }
+
+    impl ScanEngine for RecordingEngine {
+        fn run(
+            &self,
+            mode: ScanMode,
+            _root_drive: char,
+            _cfg: Config,
+            _migrations: Vec<Migration>,
+            _excluded_paths: Vec<String>,
+            _cancel: Arc<AtomicBool>,
+            _on_progress: Arc<dyn Fn(ScanProgressEvent) + Send + Sync>,
+        ) -> Result<ScanOutcome, ScanDriveError> {
+            self.modes.lock().unwrap().push(mode);
+            self.results
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("RecordingEngine 结果队列耗尽")
+        }
+    }
+}
+
+#[cfg(test)]
+mod frame_tests {
+    use super::*;
+
+    #[test]
+    fn frame_roundtrip_and_zero_length_body() {
+        let bytes = encode_frame(&HostToHelper::Ping).unwrap();
+        let expected = br#"{"kind":"ping"}"#;
+        assert_eq!(&bytes[..4], &(expected.len() as u32).to_le_bytes());
+        assert_eq!(&bytes[4..], expected);
+        let mut slice = &bytes[..];
+        let decoded: HostToHelper = read_frame(&mut slice).unwrap();
+        assert!(matches!(decoded, HostToHelper::Ping));
+        assert!(slice.is_empty());
+
+        let zero = 0u32.to_le_bytes();
+        let mut zs = &zero[..];
+        let err = read_frame::<_, serde_json::Value>(&mut zs).unwrap_err();
+        assert!(err.contains("反序列化帧失败"), "0 字节 body 应反序列化报错: {err}");
+    }
+
+    struct ChunkedReader {
+        data: Vec<u8>,
+        pos: usize,
+        max_chunk: usize,
+    }
+
+    impl Read for ChunkedReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.pos >= self.data.len() {
+                return Ok(0);
+            }
+            let n = (self.data.len() - self.pos).min(self.max_chunk).min(buf.len());
+            buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn frame_handles_fragmented_and_coalesced_reads() {
+        let f1 = encode_frame(&HostToHelper::Ping).unwrap();
+        let f2 = encode_frame(&HostToHelper::Shutdown).unwrap();
+
+        for chunk in [1usize, 2, 3, 7] {
+            let mut r = ChunkedReader { data: f1.clone(), pos: 0, max_chunk: chunk };
+            let a: HostToHelper = read_frame(&mut r).unwrap();
+            assert!(matches!(a, HostToHelper::Ping), "chunk={chunk}");
+        }
+
+        let mut joined = f1.clone();
+        joined.extend_from_slice(&f2);
+        let mut cursor = io::Cursor::new(joined);
+        let a: HostToHelper = read_frame(&mut cursor).unwrap();
+        let b: HostToHelper = read_frame(&mut cursor).unwrap();
+        assert!(matches!(a, HostToHelper::Ping));
+        assert!(matches!(b, HostToHelper::Shutdown));
+        assert_eq!(cursor.position() as usize, cursor.get_ref().len());
+
+        let mut empty = io::Cursor::new(Vec::new());
+        let eof: Result<HostToHelper, String> = read_frame(&mut empty);
+        assert_eq!(eof.unwrap_err(), "EOF");
+
+        let mut half = io::Cursor::new(vec![1u8, 0u8]);
+        assert!(read_frame::<_, HostToHelper>(&mut half).is_err());
+    }
+
+    #[test]
+    fn frame_rejects_oversized_header() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&(MAX_FRAME_BYTES + 1).to_le_bytes());
+        let mut cursor = io::Cursor::new(bytes);
+        let err = read_frame::<_, HostToHelper>(&mut cursor).unwrap_err();
+        assert!(err.contains("超过上限"), "错误信息应说明超过上限: {err}");
+    }
+
+    #[test]
+    fn protocol_enums_serialize_with_expected_tags() {
+        let outcome = HelperScanOutcome::Failed {
+            error: ScanFailurePayload::FastScanUnavailable {
+                reason: FastScanFailure::UnsupportedFilesystem { actual: "FAT32".into() },
+            },
+        };
+        let frame = encode_frame(&HelperToHost::ScanResult { request_id: 7, outcome }).unwrap();
+        let mut c = io::Cursor::new(frame);
+        let back: HelperToHost = read_frame(&mut c).unwrap();
+        match back {
+            HelperToHost::ScanResult { request_id, outcome } => {
+                assert_eq!(request_id, 7);
+                match outcome {
+                    HelperScanOutcome::Failed {
+                        error: ScanFailurePayload::FastScanUnavailable { reason },
+                    } => assert!(matches!(
+                        reason,
+                        FastScanFailure::UnsupportedFilesystem { .. }
+                    )),
+                    _ => panic!("unexpected outcome"),
+                }
+            }
+            _ => panic!("unexpected msg"),
+        }
+
+        let scan = HostToHelper::Scan {
+            request_id: 1,
+            cfg: crate::helper::test_support::test_config(),
+            migrations: vec![],
+            excluded_paths: vec![r"C:\Windows".into()],
+        };
+        let v = serde_json::to_value(&scan).unwrap();
+        assert_eq!(v["kind"], "scan");
+        assert_eq!(v["request_id"], 1);
+    }
+}
+
+#[cfg(test)]
+mod loop_tests {
+    use super::*;
+    use crate::helper::test_support::*;
+    use crate::models::{CurrentPhase, ScanMode, ScanSource};
+    use std::net::{TcpListener, TcpStream};
+    use std::thread;
+    use std::time::Duration;
+
+    struct MockHelperScanner {
+        behavior: Arc<
+            dyn Fn(
+                    Arc<AtomicBool>,
+                    Arc<dyn Fn(ScanProgressEvent) + Send + Sync>,
+                ) -> Result<(TreeStore, ScanDiagnostics), ScanDriveError>
+                + Send
+                + Sync,
+        >,
+    }
+
+    impl HelperScanner for MockHelperScanner {
+        fn run_mft(
+            &self,
+            _cfg: Config,
+            _migrations: Vec<Migration>,
+            _excluded_paths: Vec<String>,
+            cancel: Arc<AtomicBool>,
+            on_progress: Arc<dyn Fn(ScanProgressEvent) + Send + Sync>,
+        ) -> Result<(TreeStore, ScanDiagnostics), ScanDriveError> {
+            (self.behavior)(cancel, on_progress)
+        }
+    }
+
+    fn tcp_pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(addr).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        client.set_nodelay(true).unwrap();
+        server.set_nodelay(true).unwrap();
+        (client, server)
+    }
+
+    fn progress_evt(n: u64) -> ScanProgressEvent {
+        ScanProgressEvent {
+            scanned_records: n,
+            scanned_dirs: 0,
+            scanned_files: n / 2,
+            estimated_record_slots: 100,
+            current_phase: CurrentPhase::ReadingMft,
+        }
+    }
+
+    fn client_handshake(client: &mut TcpStream, expected_token: &str) {
+        client.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let hello: HelperToHost = read_frame(client).unwrap();
+        match hello {
+            HelperToHost::Hello { token } => assert_eq!(token, expected_token),
+            other => panic!("期望 Hello，实际 {other:?}"),
+        }
+        write_frame(client, &HostToHelper::Welcome).unwrap();
+        let ready: HelperToHost = read_frame(client).unwrap();
+        assert!(matches!(ready, HelperToHost::Ready));
+        client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    }
+
+    #[test]
+    fn loop_scans_and_streams_progress_then_result() {
+        let (mut client, server) = tcp_pair();
+        let scanner = Arc::new(MockHelperScanner {
+            behavior: Arc::new(|_cancel, on_progress| {
+                on_progress(progress_evt(10));
+                on_progress(progress_evt(50));
+                Ok((test_store("mft-1", ScanSource::Mft), test_diagnostics()))
+            }),
+        });
+        let handle = thread::spawn(move || {
+            run_helper_loop_with_token(
+                server,
+                "tok-123".to_string(),
+                scanner,
+                0,
+                Duration::from_secs(5),
+                Duration::from_secs(3),
+            )
+        });
+
+        client_handshake(&mut client, "tok-123");
+        write_frame(&mut client, &HostToHelper::Ping).unwrap();
+        write_frame(
+            &mut client,
+            &HostToHelper::Scan {
+                request_id: 42,
+                cfg: test_config(),
+                migrations: vec![],
+                excluded_paths: vec![],
+            },
+        )
+        .unwrap();
+
+        let mut saw_pong = false;
+        let mut progresses = Vec::new();
+        let mut got_result = false;
+        for _ in 0..10 {
+            let msg: HelperToHost = read_frame(&mut client).unwrap();
+            match msg {
+                HelperToHost::Pong => saw_pong = true,
+                HelperToHost::Progress { request_id, event } => {
+                    assert_eq!(request_id, 42);
+                    progresses.push(event.scanned_records);
+                }
+                HelperToHost::ScanResult { request_id, outcome } => {
+                    assert_eq!(request_id, 42);
+                    match outcome {
+                        HelperScanOutcome::Complete { store, .. } => {
+                            assert_eq!(store.scan_id(), "mft-1");
+                            assert_eq!(store.roots()[0].path, r"C:\目录甲");
+                        }
+                        _ => panic!("期望 Complete"),
+                    }
+                    got_result = true;
+                    break;
+                }
+                other => panic!("意外消息: {other:?}"),
+            }
+        }
+        assert!(got_result);
+        assert_eq!(progresses, vec![10, 50]);
+        assert!(saw_pong, "Ping 应收到 Pong");
+
+        write_frame(&mut client, &HostToHelper::Shutdown).unwrap();
+        let exit = handle.join().unwrap();
+        assert_eq!(exit, HelperLoopExit::Shutdown);
+    }
+
+    #[test]
+    fn loop_cancel_signals_scanner_and_returns_cancelled_outcome() {
+        let (mut client, server) = tcp_pair();
+        let cancel_observed = Arc::new(AtomicBool::new(false));
+        let co = cancel_observed.clone();
+        let scanner = Arc::new(MockHelperScanner {
+            behavior: Arc::new(move |cancel: Arc<AtomicBool>, _cb| {
+                let start = std::time::Instant::now();
+                while !cancel.load(Ordering::Relaxed) {
+                    if start.elapsed() > Duration::from_secs(5) {
+                        return Err(ScanDriveError::FastScanFailure(FastScanFailure::Io {
+                            code: None,
+                        }));
+                    }
+                    thread::sleep(Duration::from_millis(20));
+                }
+                co.store(true, Ordering::Relaxed);
+                Err(ScanDriveError::Cancelled)
+            }),
+        });
+        let handle = thread::spawn(move || {
+            run_helper_loop_with_token(
+                server,
+                "t".to_string(),
+                scanner,
+                0,
+                Duration::from_secs(5),
+                Duration::from_secs(3),
+            )
+        });
+        client_handshake(&mut client, "t");
+        write_frame(
+            &mut client,
+            &HostToHelper::Scan {
+                request_id: 9,
+                cfg: test_config(),
+                migrations: vec![],
+                excluded_paths: vec![],
+            },
+        )
+        .unwrap();
+        thread::sleep(Duration::from_millis(100));
+        write_frame(&mut client, &HostToHelper::Cancel { request_id: 9 }).unwrap();
+
+        loop {
+            let msg: HelperToHost = read_frame(&mut client).unwrap();
+            if let HelperToHost::ScanResult { request_id, outcome } = msg {
+                assert_eq!(request_id, 9);
+                assert!(matches!(
+                    outcome,
+                    HelperScanOutcome::Failed {
+                        error: ScanFailurePayload::Cancelled
+                    }
+                ));
+                break;
+            }
+        }
+        assert!(cancel_observed.load(Ordering::Relaxed));
+        drop(client);
+        let exit = handle.join().unwrap();
+        assert_eq!(exit, HelperLoopExit::Eof);
+    }
+
+    #[test]
+    fn loop_eof_cancels_running_scan_and_exits() {
+        let (mut client, server) = tcp_pair();
+        let cancel_seen = Arc::new(AtomicBool::new(false));
+        let cs = cancel_seen.clone();
+        let scanner = Arc::new(MockHelperScanner {
+            behavior: Arc::new(move |cancel: Arc<AtomicBool>, _| {
+                let start = std::time::Instant::now();
+                while !cancel.load(Ordering::Relaxed)
+                    && start.elapsed() < Duration::from_secs(5)
+                {
+                    thread::sleep(Duration::from_millis(20));
+                }
+                if cancel.load(Ordering::Relaxed) {
+                    cs.store(true, Ordering::Relaxed);
+                }
+                Err(ScanDriveError::Cancelled)
+            }),
+        });
+        let handle = thread::spawn(move || {
+            run_helper_loop_with_token(
+                server,
+                "t".to_string(),
+                scanner,
+                0,
+                Duration::from_secs(30),
+                Duration::from_secs(3),
+            )
+        });
+        client_handshake(&mut client, "t");
+        write_frame(
+            &mut client,
+            &HostToHelper::Scan {
+                request_id: 1,
+                cfg: test_config(),
+                migrations: vec![],
+                excluded_paths: vec![],
+            },
+        )
+        .unwrap();
+        thread::sleep(Duration::from_millis(100));
+        drop(client);
+        let exit = handle.join().unwrap();
+        assert_eq!(exit, HelperLoopExit::Eof);
+        for _ in 0..50 {
+            if cancel_seen.load(Ordering::Relaxed) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            cancel_seen.load(Ordering::Relaxed),
+            "TCP EOF 必须置当前扫描 cancel 标志"
+        );
+    }
+
+    #[test]
+    fn loop_idle_timeout_exits_when_no_scan_running() {
+        let (mut client, server) = tcp_pair();
+        let scanner = Arc::new(MockHelperScanner {
+            behavior: Arc::new(|_, _| {
+                Ok((test_store("s", ScanSource::Mft), test_diagnostics()))
+            }),
+        });
+        let start = std::time::Instant::now();
+        let handle = thread::spawn(move || {
+            run_helper_loop_with_token(
+                server,
+                "t".to_string(),
+                scanner,
+                0,
+                Duration::from_millis(350),
+                Duration::from_secs(3),
+            )
+        });
+        client_handshake(&mut client, "t");
+        let exit = handle.join().unwrap();
+        assert_eq!(exit, HelperLoopExit::IdleTimeout);
+        assert!(start.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn loop_rejects_non_welcome_first_message() {
+        let (mut client, server) = tcp_pair();
+        let scanner = Arc::new(MockHelperScanner {
+            behavior: Arc::new(|_, _| {
+                Ok((test_store("s", ScanSource::Mft), test_diagnostics()))
+            }),
+        });
+        let handle = thread::spawn(move || {
+            run_helper_loop_with_token(
+                server,
+                "t".to_string(),
+                scanner,
+                0,
+                Duration::from_secs(5),
+                Duration::from_secs(3),
+            )
+        });
+        client.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let hello: HelperToHost = read_frame(&mut client).unwrap();
+        assert!(matches!(hello, HelperToHost::Hello { .. }));
+        write_frame(
+            &mut client,
+            &HostToHelper::Scan {
+                request_id: 1,
+                cfg: test_config(),
+                migrations: vec![],
+                excluded_paths: vec![],
+            },
+        )
+        .unwrap();
+        let exit = handle.join().unwrap();
+        assert_eq!(exit, HelperLoopExit::HandshakeFailed);
+    }
+
+    #[test]
+    fn loop_survives_partial_frame_split_across_read_timeouts() {
+        let (mut client, server) = tcp_pair();
+        let scanner = Arc::new(MockHelperScanner {
+            behavior: Arc::new(|_, _| {
+                Ok((test_store("slow-ok", ScanSource::Mft), test_diagnostics()))
+            }),
+        });
+        let handle = thread::spawn(move || {
+            run_helper_loop_with_token(
+                server,
+                "t".to_string(),
+                scanner,
+                0,
+                Duration::from_secs(10),
+                Duration::from_secs(3),
+            )
+        });
+        client_handshake(&mut client, "t");
+
+        let full = encode_frame(&HostToHelper::Scan {
+            request_id: 77,
+            cfg: test_config(),
+            migrations: vec![],
+            excluded_paths: vec![],
+        })
+        .unwrap();
+        client.write_all(&full[..7]).unwrap();
+        thread::sleep(Duration::from_millis(500));
+        client.write_all(&full[7..]).unwrap();
+
+        client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut got = false;
+        for _ in 0..5 {
+            let msg: HelperToHost = read_frame(&mut client).unwrap();
+            if let HelperToHost::ScanResult { request_id, outcome } = msg {
+                assert_eq!(request_id, 77);
+                assert!(matches!(outcome, HelperScanOutcome::Complete { .. }));
+                got = true;
+                break;
+            }
+        }
+        assert!(got);
+        write_frame(&mut client, &HostToHelper::Shutdown).unwrap();
+        assert_eq!(handle.join().unwrap(), HelperLoopExit::Shutdown);
+    }
+
+    #[test]
+    fn real_helper_scanner_returns_cancelled_when_cancel_set_on_success() {
+        let engine = Arc::new(RecordingEngine::new(vec![outcome(arc_store(
+            "x",
+            ScanSource::Mft,
+        ))]));
+        let scanner = RealHelperScanner::with_engine(engine.clone());
+        let cancel = Arc::new(AtomicBool::new(true));
+        let res = scanner.run_mft(test_config(), vec![], vec![], cancel, Arc::new(|_| {}));
+        assert!(matches!(res, Err(ScanDriveError::Cancelled)));
+        assert_eq!(&*engine.modes.lock().unwrap(), &vec![ScanMode::Mft]);
+    }
+}

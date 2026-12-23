@@ -3,6 +3,7 @@ pub mod commands;
 pub mod error;
 pub mod file_ops;
 pub mod history;
+pub mod helper;
 pub mod journal;
 pub mod junction;
 pub mod mft;
