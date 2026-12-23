@@ -878,6 +878,10 @@ mod tests {
             current_scan: Arc::new(RwLock::new(None)),
             scan_engine: engine,
             startup_scan_intent: Arc::new(Mutex::new(Some(false))),
+            helper_manager: Arc::new(crate::helper::HelperManager::with_launcher(
+                Arc::new(crate::helper::Win32HelperLauncher),
+                Arc::new(|| true),
+            )),
         }
     }
 

@@ -33,6 +33,8 @@ pub struct AppState {
     pub scan_engine: Arc<dyn ScanEngine>,
     /// 启动时的一次性提权扫描意图：None=未取过、Some(true)=提权启动应自动扫描、Some(false)=非提权或已取过
     pub startup_scan_intent: Arc<Mutex<Option<bool>>>,
+    /// MFT 隐藏提权 helper 会话管理（未提权主进程专用）
+    pub helper_manager: Arc<crate::helper::HelperManager>,
 }
 
 /// 启动时根据 journal 恢复决策。

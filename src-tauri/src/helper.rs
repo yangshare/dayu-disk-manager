@@ -686,9 +686,7 @@ pub fn run_from_args() -> i32 {
 }
 
 use std::collections::HashMap;
-use std::net::Shutdown;
-#[allow(unused_imports)]
-use std::net::TcpListener;
+use std::net::{Shutdown, TcpListener};
 use std::sync::atomic::{AtomicU64, AtomicUsize};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::Weak;
@@ -1059,6 +1057,346 @@ impl Drop for HelperConnection {
         }
         let _ = self.writer.get_mut().map(|s| s.shutdown(Shutdown::Both));
         let _ = self.process_handle.get_mut().map(|h| h.take());
+    }
+}
+
+// ===== 主进程：Helper 启动器与生命周期管理 =====
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HelperLaunchError {
+    Cancelled,
+    Failed(String),
+}
+
+pub trait HelperLauncher: Send + Sync {
+    /// 拉起提权 helper 并完成握手。必须在阻塞线程（spawn_blocking）中调用。
+    fn launch(&self) -> Result<Arc<HelperConnection>, HelperLaunchError>;
+}
+
+/// 将 HRESULT（如 0x800704C7）还原为 Win32 错误码（如 1223 ERROR_CANCELLED）。
+pub fn win32_code_from_hresult(hr: i32) -> u32 {
+    let v = hr as u32;
+    if (v & 0xFFFF_0000) == 0x8007_0000 {
+        v & 0xFFFF
+    } else {
+        v
+    }
+}
+
+pub struct Win32HelperLauncher;
+
+#[cfg(windows)]
+impl Win32HelperLauncher {
+    fn process_exited(hprocess: windows::Win32::Foundation::HANDLE) -> bool {
+        use windows::Win32::Foundation::WAIT_OBJECT_0;
+        use windows::Win32::System::Threading::WaitForSingleObject;
+        unsafe { WaitForSingleObject(hprocess, 0) == WAIT_OBJECT_0 }
+    }
+
+    fn spawn_shell_execute(
+        port: u16,
+        token: &str,
+    ) -> Result<windows::Win32::Foundation::HANDLE, HelperLaunchError> {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::core::PCWSTR;
+        use windows::Win32::Foundation::{GetLastError, ERROR_CANCELLED};
+        use windows::Win32::UI::Shell::{
+            ShellExecuteExW, SHELLEXECUTEINFOW, SEE_MASK_NOCLOSEPROCESS,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
+
+        let exe = std::env::current_exe().map_err(|e| {
+            HelperLaunchError::Failed(format!("解析 current_exe 失败: {e}"))
+        })?;
+        let params = format!(
+            "--mft-helper --port {port} --token {token} --parent-pid {}",
+            std::process::id()
+        );
+        let verb_wide: Vec<u16> = "runas".encode_utf16().chain(std::iter::once(0)).collect();
+        let exe_wide: Vec<u16> = exe.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        let params_wide: Vec<u16> = params.encode_utf16().chain(std::iter::once(0)).collect();
+
+        unsafe {
+            let mut info: SHELLEXECUTEINFOW = std::mem::zeroed();
+            info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+            info.fMask = SEE_MASK_NOCLOSEPROCESS;
+            info.lpVerb = PCWSTR(verb_wide.as_ptr());
+            info.lpFile = PCWSTR(exe_wide.as_ptr());
+            info.lpParameters = PCWSTR(params_wide.as_ptr());
+            info.nShow = SW_HIDE.0;
+
+            match ShellExecuteExW(&mut info) {
+                Ok(()) => {
+                    if info.hProcess.is_invalid() {
+                        return Err(HelperLaunchError::Failed(
+                            "ShellExecuteExW 未返回有效 hProcess".into(),
+                        ));
+                    }
+                    Ok(info.hProcess)
+                }
+                Err(e) => {
+                    let code_from_hr = win32_code_from_hresult(e.code().0);
+                    let last_err = GetLastError().0;
+                    if code_from_hr == ERROR_CANCELLED.0 || last_err == ERROR_CANCELLED.0 {
+                        Err(HelperLaunchError::Cancelled)
+                    } else {
+                        Err(HelperLaunchError::Failed(format!(
+                            "ShellExecuteExW 失败 code={code_from_hr} (last_err={last_err}): {e}"
+                        )))
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl HelperLauncher for Win32HelperLauncher {
+    fn launch(&self) -> Result<Arc<HelperConnection>, HelperLaunchError> {
+        #[cfg(windows)]
+        {
+            use windows::Win32::Foundation::CloseHandle;
+
+            let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| {
+                HelperLaunchError::Failed(format!("绑定回环监听端口失败: {e}"))
+            })?;
+            listener.set_nonblocking(true).map_err(|e| {
+                HelperLaunchError::Failed(format!("设置监听非阻塞失败: {e}"))
+            })?;
+            let port = listener
+                .local_addr()
+                .map_err(|e| HelperLaunchError::Failed(format!("读取本地端口失败: {e}")))?
+                .port();
+            let token = uuid::Uuid::new_v4().to_string();
+
+            let hprocess = Self::spawn_shell_execute(port, &token)?;
+            let raw_hp = hprocess.0 as usize;
+            let deadline = Instant::now() + Duration::from_secs(15);
+
+            loop {
+                match listener.accept() {
+                    Ok((stream, peer)) => {
+                        if !peer.ip().is_loopback() {
+                            let _ = unsafe { CloseHandle(hprocess) };
+                            return Err(HelperLaunchError::Failed(format!(
+                                "非回环连接被拒绝: {peer}"
+                            )));
+                        }
+                        drop(listener);
+                        let mut s = stream;
+                        let _ = s.set_nodelay(true);
+                        if let Err(msg) =
+                            complete_host_handshake(&mut s, &token, Duration::from_secs(15))
+                        {
+                            let _ = unsafe { CloseHandle(hprocess) };
+                            return Err(HelperLaunchError::Failed(msg));
+                        }
+                        return Ok(HelperConnection::from_authenticated_stream(
+                            s,
+                            Some(ChildProcessHandle::from_raw(raw_hp)),
+                        ));
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        if Self::process_exited(hprocess) {
+                            let _ = unsafe { CloseHandle(hprocess) };
+                            return Err(HelperLaunchError::Failed(
+                                "helper 进程启动后已退出（可能权限不足或崩溃）".into(),
+                            ));
+                        }
+                        if Instant::now() >= deadline {
+                            let _ = unsafe { CloseHandle(hprocess) };
+                            return Err(HelperLaunchError::Failed(
+                                "等待 helper 连接超时（15 秒）".into(),
+                            ));
+                        }
+                        thread::sleep(Duration::from_millis(50));
+                    }
+                    Err(e) => {
+                        let _ = unsafe { CloseHandle(hprocess) };
+                        return Err(HelperLaunchError::Failed(format!("accept 失败: {e}")));
+                    }
+                }
+            }
+        }
+
+        #[cfg(not(windows))]
+        {
+            Err(HelperLaunchError::Failed("仅支持 Windows".into()))
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HelperSessionKind {
+    NotStarted,
+    Ready,
+    Declined,
+    FailedCooldown,
+}
+
+struct HelperSessionSlot {
+    kind: HelperSessionKind,
+    connection: Option<Arc<HelperConnection>>,
+}
+
+pub enum ManualLaunchOutcome {
+    Ready(Arc<HelperConnection>),
+    Declined,
+    Failed,
+    CancelledByLocal,
+}
+
+pub struct HelperManager {
+    session: Mutex<HelperSessionSlot>,
+    launcher: Arc<dyn HelperLauncher>,
+    is_elevated_fn: Arc<dyn Fn() -> bool + Send + Sync>,
+}
+
+impl HelperManager {
+    pub fn production() -> Self {
+        Self::with_launcher(
+            Arc::new(Win32HelperLauncher),
+            Arc::new(crate::win32::is_elevated_current),
+        )
+    }
+
+    pub fn with_launcher(
+        launcher: Arc<dyn HelperLauncher>,
+        is_elevated_fn: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> Self {
+        Self {
+            session: Mutex::new(HelperSessionSlot {
+                kind: HelperSessionKind::NotStarted,
+                connection: None,
+            }),
+            launcher,
+            is_elevated_fn,
+        }
+    }
+
+    pub fn is_elevated(&self) -> bool {
+        (self.is_elevated_fn)()
+    }
+
+    pub fn state_kind(&self) -> HelperSessionKind {
+        self.session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .kind
+    }
+
+    pub fn get_ready_connection(&self) -> Option<Arc<HelperConnection>> {
+        let mut guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.kind != HelperSessionKind::Ready {
+            return None;
+        }
+        match guard.connection.as_ref() {
+            Some(conn) if !conn.is_closed() => Some(Arc::clone(conn)),
+            _ => {
+                guard.connection = None;
+                guard.kind = HelperSessionKind::NotStarted;
+                None
+            }
+        }
+    }
+
+    pub fn invalidate_connection(&self, conn: &Arc<HelperConnection>, cooldown: bool) {
+        {
+            let mut guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(cur) = guard.connection.as_ref() {
+                if !Arc::ptr_eq(cur, conn) {
+                    return;
+                }
+            }
+            guard.connection = None;
+            if guard.kind != HelperSessionKind::Declined {
+                guard.kind = if cooldown {
+                    HelperSessionKind::FailedCooldown
+                } else {
+                    HelperSessionKind::NotStarted
+                };
+            }
+        }
+        conn.disconnect();
+    }
+
+    pub fn mark_declined(&self) {
+        let old = {
+            let mut guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
+            guard.kind = HelperSessionKind::Declined;
+            guard.connection.take()
+        };
+        if let Some(conn) = old {
+            conn.shutdown();
+        }
+    }
+
+    /// 手动扫描（mode == Auto）获取 helper 会话：复用 Ready -> 未启动/冷却则拉起 -> 处理取消/拒绝。
+    pub fn launch_for_manual_scan(&self, cancel: &Arc<AtomicBool>) -> ManualLaunchOutcome {
+        if cancel.load(Ordering::Relaxed) {
+            return ManualLaunchOutcome::CancelledByLocal;
+        }
+        if let Some(conn) = self.get_ready_connection() {
+            return ManualLaunchOutcome::Ready(conn);
+        }
+        if self.state_kind() == HelperSessionKind::Declined {
+            return ManualLaunchOutcome::Declined;
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return ManualLaunchOutcome::CancelledByLocal;
+        }
+
+        match self.launcher.launch() {
+            Ok(conn) => {
+                if cancel.load(Ordering::Relaxed) {
+                    conn.shutdown();
+                    return ManualLaunchOutcome::CancelledByLocal;
+                }
+                let old_conn_opt: Option<Option<Arc<HelperConnection>>> = {
+                    let mut guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard.kind == HelperSessionKind::Declined {
+                        None
+                    } else {
+                        guard.kind = HelperSessionKind::Ready;
+                        Some(guard.connection.replace(conn.clone()))
+                    }
+                };
+                match old_conn_opt {
+                    Some(old) => {
+                        if let Some(prev) = old {
+                            if !Arc::ptr_eq(&prev, &conn) {
+                                prev.shutdown();
+                            }
+                        }
+                        ManualLaunchOutcome::Ready(conn)
+                    }
+                    None => {
+                        conn.shutdown();
+                        ManualLaunchOutcome::Declined
+                    }
+                }
+            }
+            Err(HelperLaunchError::Cancelled) => {
+                if cancel.load(Ordering::Relaxed) {
+                    return ManualLaunchOutcome::CancelledByLocal;
+                }
+                self.mark_declined();
+                ManualLaunchOutcome::Declined
+            }
+            Err(HelperLaunchError::Failed(msg)) => {
+                log::warn!("[dayu] MFT helper 启动失败: {msg}");
+                {
+                    let mut guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard.kind != HelperSessionKind::Declined {
+                        guard.kind = HelperSessionKind::FailedCooldown;
+                    }
+                }
+                if cancel.load(Ordering::Relaxed) {
+                    ManualLaunchOutcome::CancelledByLocal
+                } else {
+                    ManualLaunchOutcome::Failed
+                }
+            }
+        }
     }
 }
 
@@ -1934,5 +2272,245 @@ mod connection_tests {
         assert!(matches!(res, Err(HelperCallError::Disconnected)), "实际: {res:?}");
         drop(conn);
         let _ = server.join().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod manager_tests {
+    use super::*;
+    use crate::helper::test_support::*;
+    use std::collections::VecDeque;
+    use std::sync::atomic::AtomicUsize;
+
+    enum MockLaunchReply {
+        Ready(Arc<HelperConnection>),
+        Cancelled,
+        Failed(String),
+    }
+
+    struct MockLauncher {
+        calls: AtomicUsize,
+        replies: Mutex<VecDeque<MockLaunchReply>>,
+        on_launch: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    }
+
+    impl MockLauncher {
+        fn new(replies: Vec<MockLaunchReply>) -> Arc<Self> {
+            Arc::new(Self {
+                calls: AtomicUsize::new(0),
+                replies: Mutex::new(replies.into()),
+                on_launch: Mutex::new(None),
+            })
+        }
+
+        fn set_hook(&self, hook: Arc<dyn Fn() + Send + Sync>) {
+            *self.on_launch.lock().unwrap() = Some(hook);
+        }
+
+        fn call_count(&self) -> usize {
+            self.calls.load(Ordering::Relaxed)
+        }
+    }
+
+    impl HelperLauncher for MockLauncher {
+        fn launch(&self) -> Result<Arc<HelperConnection>, HelperLaunchError> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            if let Some(hook) = self.on_launch.lock().unwrap().clone() {
+                hook();
+            }
+            match self
+                .replies
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("MockLauncher 回复耗尽")
+            {
+                MockLaunchReply::Ready(c) => Ok(c),
+                MockLaunchReply::Cancelled => Err(HelperLaunchError::Cancelled),
+                MockLaunchReply::Failed(m) => Err(HelperLaunchError::Failed(m)),
+            }
+        }
+    }
+
+    fn live_connection() -> (Arc<HelperConnection>, thread::JoinHandle<HelperLoopExit>) {
+        struct FastScanner;
+        impl HelperScanner for FastScanner {
+            fn run_mft(
+                &self,
+                _cfg: Config,
+                _migrations: Vec<Migration>,
+                _excluded_paths: Vec<String>,
+                _cancel: Arc<AtomicBool>,
+                _on_progress: Arc<dyn Fn(ScanProgressEvent) + Send + Sync>,
+            ) -> Result<(TreeStore, ScanDiagnostics), ScanDriveError> {
+                Ok((test_store("mgr-mft", ScanSource::Mft), test_diagnostics()))
+            }
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = thread::spawn(move || {
+            let s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            run_helper_loop_with_token(
+                s,
+                "mgr-tok".into(),
+                Arc::new(FastScanner),
+                0,
+                Duration::from_secs(30),
+                Duration::from_secs(3),
+            )
+        });
+        let (mut host, _) = listener.accept().unwrap();
+        drop(listener);
+        complete_host_handshake(&mut host, "mgr-tok", Duration::from_secs(3)).unwrap();
+        let conn = HelperConnection::from_authenticated_stream(host, None);
+        (conn, srv)
+    }
+
+    #[test]
+    fn hresult_to_win32_code_decodes_win32_errors() {
+        assert_eq!(win32_code_from_hresult(0x80070005_u32 as i32), 5);
+        assert_eq!(win32_code_from_hresult(0x800704C7_u32 as i32), 1223);
+        assert_eq!(win32_code_from_hresult(1223), 1223);
+    }
+
+    #[test]
+    fn manager_reuses_live_helper_without_relaunch() {
+        let (conn, srv) = live_connection();
+        let launcher = MockLauncher::new(vec![MockLaunchReply::Ready(conn.clone())]);
+        let mgr = HelperManager::with_launcher(launcher.clone(), Arc::new(|| false));
+        assert_eq!(mgr.state_kind(), HelperSessionKind::NotStarted);
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        assert!(matches!(
+            mgr.launch_for_manual_scan(&cancel),
+            ManualLaunchOutcome::Ready(_)
+        ));
+        assert_eq!(mgr.state_kind(), HelperSessionKind::Ready);
+
+        assert!(matches!(
+            mgr.launch_for_manual_scan(&cancel),
+            ManualLaunchOutcome::Ready(_)
+        ));
+        assert_eq!(launcher.call_count(), 1, "存活 helper 必须复用，不重复弹 UAC");
+
+        conn.shutdown();
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn manager_uac_cancel_sets_declined_and_never_prompts_again() {
+        let launcher = MockLauncher::new(vec![MockLaunchReply::Cancelled]);
+        let mgr = HelperManager::with_launcher(launcher.clone(), Arc::new(|| false));
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        assert!(matches!(
+            mgr.launch_for_manual_scan(&cancel),
+            ManualLaunchOutcome::Declined
+        ));
+        assert_eq!(mgr.state_kind(), HelperSessionKind::Declined);
+
+        assert!(matches!(
+            mgr.launch_for_manual_scan(&cancel),
+            ManualLaunchOutcome::Declined
+        ));
+        assert_eq!(launcher.call_count(), 1);
+    }
+
+    #[test]
+    fn manager_failed_launch_sets_cooldown_and_next_auto_retries() {
+        let (conn, srv) = live_connection();
+        let launcher = MockLauncher::new(vec![
+            MockLaunchReply::Failed("启动超时".into()),
+            MockLaunchReply::Ready(conn.clone()),
+        ]);
+        let mgr = HelperManager::with_launcher(launcher.clone(), Arc::new(|| false));
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        assert!(matches!(
+            mgr.launch_for_manual_scan(&cancel),
+            ManualLaunchOutcome::Failed
+        ));
+        assert_eq!(mgr.state_kind(), HelperSessionKind::FailedCooldown);
+
+        assert!(matches!(
+            mgr.launch_for_manual_scan(&cancel),
+            ManualLaunchOutcome::Ready(_)
+        ));
+        assert_eq!(launcher.call_count(), 2);
+        assert_eq!(mgr.state_kind(), HelperSessionKind::Ready);
+
+        mgr.invalidate_connection(&conn, true);
+        assert_eq!(mgr.state_kind(), HelperSessionKind::FailedCooldown);
+        conn.shutdown();
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn manager_cancel_during_uac_shutdowns_helper_and_returns_cancelled() {
+        let (conn, srv) = live_connection();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let c_for_hook = cancel.clone();
+        let launcher = MockLauncher::new(vec![MockLaunchReply::Ready(conn.clone())]);
+        launcher.set_hook(Arc::new(move || {
+            c_for_hook.store(true, Ordering::Relaxed);
+        }));
+        let mgr = HelperManager::with_launcher(launcher, Arc::new(|| false));
+
+        let out = mgr.launch_for_manual_scan(&cancel);
+        assert!(matches!(out, ManualLaunchOutcome::CancelledByLocal));
+        let exit = srv.join().unwrap();
+        assert!(matches!(exit, HelperLoopExit::Shutdown | HelperLoopExit::Eof));
+    }
+
+    #[test]
+    fn manager_cancel_during_uac_decline_returns_local_cancel() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let c_for_hook = cancel.clone();
+        let launcher = MockLauncher::new(vec![MockLaunchReply::Cancelled]);
+        launcher.set_hook(Arc::new(move || {
+            c_for_hook.store(true, Ordering::Relaxed);
+        }));
+        let mgr = HelperManager::with_launcher(launcher.clone(), Arc::new(|| false));
+
+        let out = mgr.launch_for_manual_scan(&cancel);
+        assert!(matches!(out, ManualLaunchOutcome::CancelledByLocal));
+        assert_eq!(launcher.call_count(), 1);
+    }
+
+    #[test]
+    fn manager_elevated_predicate_is_injectable() {
+        let launcher = MockLauncher::new(vec![]);
+        let mgr_elev = HelperManager::with_launcher(launcher.clone(), Arc::new(|| true));
+        assert!(mgr_elev.is_elevated());
+        let mgr_norm = HelperManager::with_launcher(launcher, Arc::new(|| false));
+        assert!(!mgr_norm.is_elevated());
+    }
+
+    #[test]
+    fn manager_dead_ready_connection_is_cleaned_and_relaunched() {
+        let (conn1, srv1) = live_connection();
+        let (conn2, srv2) = live_connection();
+        let launcher = MockLauncher::new(vec![
+            MockLaunchReply::Ready(conn1.clone()),
+            MockLaunchReply::Ready(conn2.clone()),
+        ]);
+        let mgr = HelperManager::with_launcher(launcher.clone(), Arc::new(|| false));
+        let cancel = Arc::new(AtomicBool::new(false));
+        assert!(matches!(
+            mgr.launch_for_manual_scan(&cancel),
+            ManualLaunchOutcome::Ready(_)
+        ));
+
+        conn1.disconnect();
+        assert!(mgr.get_ready_connection().is_none());
+
+        assert!(matches!(
+            mgr.launch_for_manual_scan(&cancel),
+            ManualLaunchOutcome::Ready(r) if Arc::ptr_eq(&r, &conn2)
+        ));
+        assert_eq!(launcher.call_count(), 2);
+        conn2.shutdown();
+        srv1.join().unwrap();
+        srv2.join().unwrap();
     }
 }

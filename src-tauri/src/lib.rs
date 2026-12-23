@@ -63,6 +63,7 @@ pub fn run() {
         current_scan: Arc::new(RwLock::new(None)),
         scan_engine: Arc::new(RealScanEngine),
         startup_scan_intent,
+        helper_manager: Arc::new(crate::helper::HelperManager::production()),
     };
 
     tauri::Builder::default()
