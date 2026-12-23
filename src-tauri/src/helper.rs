@@ -543,6 +543,148 @@ fn handle_host_message(
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HelperArgs {
+    pub port: u16,
+    pub token: String,
+    pub parent_pid: u32,
+}
+
+/// 解析命令行参数。必须包含 `--mft-helper`、`--port`（1..=65535）、非空 ASCII `--token`、`--parent-pid`（>0）。
+pub fn parse_helper_args(args: &[String]) -> Result<HelperArgs, String> {
+    if !args.iter().any(|a| a == "--mft-helper") {
+        return Err("缺少 --mft-helper 标记".to_string());
+    }
+    let mut port: Option<u16> = None;
+    let mut token: Option<String> = None;
+    let mut parent_pid: Option<u32> = None;
+
+    let mut i = 1usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--mft-helper" => i += 1,
+            "--port" => {
+                let v = args.get(i + 1).ok_or("--port 缺少值")?;
+                let p: u16 = v.parse().map_err(|_| format!("--port 非法: {v}"))?;
+                if p == 0 {
+                    return Err("--port 不能为 0".to_string());
+                }
+                port = Some(p);
+                i += 2;
+            }
+            "--token" => {
+                let v = args.get(i + 1).ok_or("--token 缺少值")?;
+                if v.is_empty() || !v.is_ascii() {
+                    return Err("--token 不能为空且必须为 ASCII".to_string());
+                }
+                token = Some(v.clone());
+                i += 2;
+            }
+            "--parent-pid" => {
+                let v = args.get(i + 1).ok_or("--parent-pid 缺少值")?;
+                let pid: u32 = v.parse().map_err(|_| format!("--parent-pid 非法: {v}"))?;
+                if pid == 0 {
+                    return Err("--parent-pid 不能为 0".to_string());
+                }
+                parent_pid = Some(pid);
+                i += 2;
+            }
+            other => return Err(format!("未知 helper 参数: {other}")),
+        }
+    }
+
+    Ok(HelperArgs {
+        port: port.ok_or("缺少 --port")?,
+        token: token.ok_or("缺少 --token")?,
+        parent_pid: parent_pid.ok_or("缺少 --parent-pid")?,
+    })
+}
+
+pub fn is_mft_helper_start(args: &[impl AsRef<str>]) -> bool {
+    args.iter().any(|a| a.as_ref() == "--mft-helper")
+}
+
+pub fn detach_console() {
+    #[cfg(windows)]
+    unsafe {
+        let _ = windows::Win32::System::Console::FreeConsole();
+    }
+}
+
+/// 父进程句柄监控线程：主进程正常退出/崩溃/被强杀时句柄 signaled，立即退出 helper 进程。
+/// `OpenProcess` 失败时不致命，继续依赖 TCP EOF 与空闲心跳超时两层兜底。
+#[cfg(windows)]
+pub fn spawn_parent_watchdog(parent_pid: u32) {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        OpenProcess, WaitForSingleObject, INFINITE, PROCESS_SYNCHRONIZE,
+    };
+
+    let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, parent_pid) };
+    let handle = match handle {
+        Ok(h) if !h.is_invalid() => h,
+        Ok(h) => {
+            log::warn!("[mft-helper] OpenProcess 返回无效句柄，跳过句柄监控");
+            let _ = unsafe { CloseHandle(h) };
+            return;
+        }
+        Err(e) => {
+            log::warn!("[mft-helper] OpenProcess(parent={parent_pid}) 失败: {e}，跳过句柄监控");
+            return;
+        }
+    };
+    let raw = handle.0 as usize;
+    thread::spawn(move || unsafe {
+        let h = windows::Win32::Foundation::HANDLE(raw as *mut core::ffi::c_void);
+        let _ = WaitForSingleObject(h, INFINITE);
+        let _ = CloseHandle(h);
+        std::process::exit(0);
+    });
+}
+
+#[cfg(not(windows))]
+pub fn spawn_parent_watchdog(_parent_pid: u32) {}
+
+/// helper 进程入口：连接主进程回环端口 -> 启动父进程监控 -> 进入 helper 循环。
+/// 不初始化 Tauri、不创建窗口、不读写 store/journal/history。
+pub fn run_from_args() -> i32 {
+    detach_console();
+    let args: Vec<String> = std::env::args().collect();
+    let parsed = match parse_helper_args(&args) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("[mft-helper] 参数错误: {e}");
+            return 2;
+        }
+    };
+
+    let addr = format!("127.0.0.1:{}", parsed.port);
+    let stream = match TcpStream::connect(&addr) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("[mft-helper] 连接主进程 {addr} 失败: {e}");
+            return 3;
+        }
+    };
+    let _ = stream.set_nodelay(true);
+
+    spawn_parent_watchdog(parsed.parent_pid);
+
+    let scanner: Arc<dyn HelperScanner> = Arc::new(RealHelperScanner::new());
+    let exit = run_helper_loop_with_token(
+        stream,
+        parsed.token,
+        scanner,
+        parsed.parent_pid,
+        Duration::from_secs(45),
+        Duration::from_secs(15),
+    );
+    match exit {
+        HelperLoopExit::Shutdown | HelperLoopExit::Eof | HelperLoopExit::IdleTimeout => 0,
+        HelperLoopExit::IoError | HelperLoopExit::HandshakeFailed => 1,
+    }
+}
+
 #[cfg(test)]
 #[allow(dead_code)]
 pub(crate) mod test_support {
@@ -1163,5 +1305,62 @@ mod loop_tests {
         let res = scanner.run_mft(test_config(), vec![], vec![], cancel, Arc::new(|_| {}));
         assert!(matches!(res, Err(ScanDriveError::Cancelled)));
         assert_eq!(&*engine.modes.lock().unwrap(), &vec![ScanMode::Mft]);
+    }
+}
+
+#[cfg(test)]
+mod args_tests {
+    use super::*;
+
+    fn strings(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn parse_helper_args_complete() {
+        let args = strings(&[
+            "dayu.exe", "--mft-helper", "--port", "51234",
+            "--token", "abc-def-123", "--parent-pid", "9876",
+        ]);
+        let parsed = parse_helper_args(&args).unwrap();
+        assert_eq!(parsed.port, 51234);
+        assert_eq!(parsed.token, "abc-def-123");
+        assert_eq!(parsed.parent_pid, 9876);
+    }
+
+    #[test]
+    fn parse_helper_args_rejects_missing_or_invalid() {
+        assert!(parse_helper_args(&strings(&["dayu.exe", "--mft-helper"])).is_err());
+
+        let a1 = strings(&["dayu.exe", "--mft-helper", "--port", "1", "--parent-pid", "2"]);
+        assert!(parse_helper_args(&a1).is_err(), "缺 token 应失败");
+
+        for bad_port in ["0", "abc", "70000", "-1"] {
+            let a = strings(&[
+                "dayu.exe", "--mft-helper", "--port", bad_port,
+                "--token", "tok", "--parent-pid", "1234",
+            ]);
+            assert!(parse_helper_args(&a).is_err(), "port={bad_port} 应被拒绝");
+        }
+
+        let a2 = strings(&[
+            "dayu.exe", "--mft-helper", "--port", "1234",
+            "--token", "", "--parent-pid", "1234",
+        ]);
+        assert!(parse_helper_args(&a2).is_err(), "空 token 应失败");
+
+        let a3 = strings(&[
+            "dayu.exe", "--port", "1234", "--token", "tok", "--parent-pid", "1234",
+        ]);
+        assert!(parse_helper_args(&a3).is_err(), "缺 --mft-helper 应失败");
+
+        let a4 = strings(&[
+            "dayu.exe", "--mft-helper", "--port", "1234",
+            "--token", "tok", "--parent-pid", "0",
+        ]);
+        assert!(parse_helper_args(&a4).is_err(), "parent-pid=0 应失败");
+
+        assert!(is_mft_helper_start(&strings(&["dayu.exe", "--mft-helper"])));
+        assert!(!is_mft_helper_start(&strings(&["dayu.exe", "--elevated-scan"])));
     }
 }
