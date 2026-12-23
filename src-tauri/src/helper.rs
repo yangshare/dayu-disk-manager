@@ -685,12 +685,390 @@ pub fn run_from_args() -> i32 {
     }
 }
 
+use std::collections::HashMap;
+use std::net::Shutdown;
+#[allow(unused_imports)]
+use std::net::TcpListener;
+use std::sync::atomic::{AtomicU64, AtomicUsize};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::Weak;
+
+const DEFAULT_CANCEL_GRACE: Duration = Duration::from_secs(5);
+const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HelperCallError {
+    CancelledByUser,
+    Disconnected,
+    WriteFailed(String),
+}
+
+impl std::fmt::Display for HelperCallError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            HelperCallError::CancelledByUser => write!(f, "扫描已取消"),
+            HelperCallError::Disconnected => write!(f, "helper 连接已断开"),
+            HelperCallError::WriteFailed(e) => write!(f, "helper 写入失败: {e}"),
+        }
+    }
+}
+
+/// 主进程侧握手：读 Hello(token) -> 校验相等 -> 写 Welcome -> 读 Ready。
+pub fn complete_host_handshake(
+    stream: &mut TcpStream,
+    expected_token: &str,
+    timeout: Duration,
+) -> Result<(), String> {
+    stream
+        .set_read_timeout(Some(timeout))
+        .map_err(|e| format!("设置握手读超时失败: {e}"))?;
+    stream
+        .set_write_timeout(Some(timeout))
+        .map_err(|e| format!("设置握手写超时失败: {e}"))?;
+
+    let hello: HelperToHost = read_frame(stream).map_err(|e| format!("读取 Hello 失败: {e}"))?;
+    match hello {
+        HelperToHost::Hello { token } if token == expected_token && !token.is_empty() => {}
+        HelperToHost::Hello { .. } => {
+            let _ = stream.shutdown(Shutdown::Both);
+            return Err("helper token 校验不匹配".to_string());
+        }
+        other => {
+            let _ = stream.shutdown(Shutdown::Both);
+            return Err(format!("握手第一条消息不是 Hello: {other:?}"));
+        }
+    }
+
+    write_frame(stream, &HostToHelper::Welcome)?;
+    let ready: HelperToHost = read_frame(stream).map_err(|e| format!("读取 Ready 失败: {e}"))?;
+    if !matches!(ready, HelperToHost::Ready) {
+        return Err(format!("握手期望 Ready，实际收到 {ready:?}"));
+    }
+    stream
+        .set_read_timeout(None)
+        .map_err(|e| format!("恢复阻塞读失败: {e}"))?;
+    stream
+        .set_write_timeout(Some(Duration::from_secs(30)))
+        .map_err(|e| format!("设置写超时失败: {e}"))?;
+    Ok(())
+}
+
+/// 持有 helper 子进程句柄并在 drop 时关闭（不主动杀子进程，孤儿清理由 helper 自监控保证）。
+pub struct ChildProcessHandle {
+    raw: Option<usize>,
+}
+
+impl ChildProcessHandle {
+    pub fn none() -> Self {
+        Self { raw: None }
+    }
+
+    #[cfg(windows)]
+    pub fn from_raw(raw: usize) -> Self {
+        Self {
+            raw: if raw == 0 { None } else { Some(raw) },
+        }
+    }
+
+    #[cfg(not(windows))]
+    pub fn from_raw(_raw: usize) -> Self {
+        Self::none()
+    }
+}
+
+impl Drop for ChildProcessHandle {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        if let Some(raw) = self.raw.take() {
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(
+                    windows::Win32::Foundation::HANDLE(raw as *mut core::ffi::c_void),
+                );
+            }
+        }
+    }
+}
+
+pub struct HelperConnection {
+    writer: Mutex<TcpStream>,
+    next_request_id: AtomicU64,
+    pending: Mutex<HashMap<u64, mpsc::Sender<HelperToHost>>>,
+    in_flight: AtomicUsize,
+    closed: AtomicBool,
+    cancel_grace: Duration,
+    heartbeat_stop_tx: Mutex<Option<mpsc::Sender<()>>>,
+    #[allow(dead_code)]
+    process_handle: Mutex<Option<ChildProcessHandle>>,
+}
+
+impl HelperConnection {
+    pub fn from_authenticated_stream(
+        stream: TcpStream,
+        process_handle: Option<ChildProcessHandle>,
+    ) -> Arc<Self> {
+        Self::from_authenticated_stream_with_grace(stream, process_handle, DEFAULT_CANCEL_GRACE)
+    }
+
+    pub fn from_authenticated_stream_with_grace(
+        stream: TcpStream,
+        process_handle: Option<ChildProcessHandle>,
+        cancel_grace: Duration,
+    ) -> Arc<Self> {
+        let _ = stream.set_nodelay(true);
+        let reader = stream.try_clone();
+        let conn = Arc::new(Self {
+            writer: Mutex::new(stream),
+            next_request_id: AtomicU64::new(1),
+            pending: Mutex::new(HashMap::new()),
+            in_flight: AtomicUsize::new(0),
+            closed: AtomicBool::new(false),
+            cancel_grace,
+            heartbeat_stop_tx: Mutex::new(None),
+            process_handle: Mutex::new(process_handle),
+        });
+
+        if let Ok(mut r) = reader {
+            r.set_read_timeout(None).ok();
+            let weak: Weak<HelperConnection> = Arc::downgrade(&conn);
+            thread::Builder::new()
+                .name("mft-helper-reader".into())
+                .spawn(move || loop {
+                    match read_frame::<_, HelperToHost>(&mut r) {
+                        Ok(msg) => {
+                            let Some(c) = weak.upgrade() else {
+                                break;
+                            };
+                            if c.closed.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            c.dispatch_message(msg);
+                        }
+                        Err(e) => {
+                            if let Some(c) = weak.upgrade() {
+                                c.handle_transport_dead();
+                            }
+                            log::info!("[dayu] helper 读连接断开: {e}");
+                            break;
+                        }
+                    }
+                })
+                .ok();
+        } else {
+            conn.closed.store(true, Ordering::Relaxed);
+        }
+
+        let (stop_tx, stop_rx) = mpsc::channel::<()>();
+        *conn.heartbeat_stop_tx.lock().unwrap() = Some(stop_tx);
+        let weak_hb: Weak<HelperConnection> = Arc::downgrade(&conn);
+        thread::Builder::new()
+            .name("mft-helper-heartbeat".into())
+            .spawn(move || loop {
+                match stop_rx.recv_timeout(HEARTBEAT_INTERVAL) {
+                    Ok(()) | Err(RecvTimeoutError::Disconnected) => break,
+                    Err(RecvTimeoutError::Timeout) => {
+                        let Some(c) = weak_hb.upgrade() else {
+                            break;
+                        };
+                        if c.closed.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        if c.in_flight.load(Ordering::Relaxed) == 0 {
+                            let _ = c.send_host_msg(&HostToHelper::Ping);
+                        }
+                    }
+                }
+            })
+            .ok();
+
+        conn
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Relaxed)
+    }
+
+    fn send_host_msg(&self, msg: &HostToHelper) -> Result<(), String> {
+        if self.closed.load(Ordering::Relaxed) {
+            return Err("helper 连接已关闭".to_string());
+        }
+        let mut guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        write_frame(&mut *guard, msg)
+    }
+
+    fn take_pending(&self, request_id: u64) -> Option<mpsc::Sender<HelperToHost>> {
+        let removed = self
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&request_id);
+        if removed.is_some() {
+            self.in_flight.fetch_sub(1, Ordering::Relaxed);
+        }
+        removed
+    }
+
+    fn dispatch_message(&self, msg: HelperToHost) {
+        match msg {
+            HelperToHost::Progress { request_id, event } => {
+                let tx = {
+                    self.pending
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&request_id)
+                        .cloned()
+                };
+                if let Some(tx) = tx {
+                    let _ = tx.send(HelperToHost::Progress { request_id, event });
+                }
+            }
+            HelperToHost::ScanResult { request_id, outcome } => {
+                if let Some(tx) = self.take_pending(request_id) {
+                    let _ = tx.send(HelperToHost::ScanResult { request_id, outcome });
+                }
+            }
+            HelperToHost::Pong | HelperToHost::Hello { .. } | HelperToHost::Ready => {}
+        }
+    }
+
+    fn handle_transport_dead(&self) {
+        self.closed.store(true, Ordering::Relaxed);
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.in_flight.store(0, Ordering::Relaxed);
+        let _ = self
+            .writer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .shutdown(Shutdown::Both);
+    }
+
+    pub fn disconnect(&self) {
+        self.handle_transport_dead();
+    }
+
+    pub fn shutdown(&self) {
+        let _ = self.send_host_msg(&HostToHelper::Shutdown);
+        self.disconnect();
+    }
+
+    pub fn run_scan(
+        &self,
+        cfg: Config,
+        migrations: Vec<Migration>,
+        excluded_paths: Vec<String>,
+        cancel: Arc<AtomicBool>,
+        on_progress: Arc<dyn Fn(ScanProgressEvent) + Send + Sync>,
+    ) -> Result<HelperScanOutcome, HelperCallError> {
+        if self.is_closed() {
+            return Err(HelperCallError::Disconnected);
+        }
+        let request_id = self.next_request_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = mpsc::channel::<HelperToHost>();
+        {
+            self.pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(request_id, tx);
+        }
+        self.in_flight.fetch_add(1, Ordering::Relaxed);
+
+        if let Err(e) = self.send_host_msg(&HostToHelper::Scan {
+            request_id,
+            cfg,
+            migrations,
+            excluded_paths,
+        }) {
+            self.take_pending(request_id);
+            self.handle_transport_dead();
+            return Err(HelperCallError::WriteFailed(e));
+        }
+
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                return self.finish_cancel(request_id, &rx);
+            }
+            if self.is_closed() {
+                self.take_pending(request_id);
+                return Err(HelperCallError::Disconnected);
+            }
+
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(HelperToHost::Progress { event, .. }) => on_progress(event),
+                Ok(HelperToHost::ScanResult { outcome, .. }) => {
+                    self.take_pending(request_id);
+                    return Ok(outcome);
+                }
+                Ok(_) => continue,
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => {
+                    self.take_pending(request_id);
+                    self.handle_transport_dead();
+                    return Err(HelperCallError::Disconnected);
+                }
+            }
+        }
+    }
+
+    fn finish_cancel(
+        &self,
+        request_id: u64,
+        rx: &mpsc::Receiver<HelperToHost>,
+    ) -> Result<HelperScanOutcome, HelperCallError> {
+        let deadline = Instant::now() + self.cancel_grace;
+        if self
+            .send_host_msg(&HostToHelper::Cancel { request_id })
+            .is_err()
+        {
+            self.take_pending(request_id);
+            self.disconnect();
+            return Err(HelperCallError::CancelledByUser);
+        }
+
+        while Instant::now() < deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let wait = remaining.min(Duration::from_millis(100));
+            match rx.recv_timeout(wait) {
+                Ok(HelperToHost::ScanResult { .. }) => {
+                    self.take_pending(request_id);
+                    return Err(HelperCallError::CancelledByUser);
+                }
+                Ok(_) => continue,
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+
+        self.take_pending(request_id);
+        self.disconnect();
+        Err(HelperCallError::CancelledByUser)
+    }
+}
+
+impl Drop for HelperConnection {
+    fn drop(&mut self) {
+        self.closed.store(true, Ordering::Relaxed);
+        if let Some(tx) = self
+            .heartbeat_stop_tx
+            .get_mut()
+            .ok()
+            .and_then(|opt| opt.take())
+        {
+            let _ = tx.send(());
+        }
+        let _ = self.writer.get_mut().map(|s| s.shutdown(Shutdown::Both));
+        let _ = self.process_handle.get_mut().map(|h| h.take());
+    }
+}
+
 #[cfg(test)]
 #[allow(dead_code)]
 pub(crate) mod test_support {
     use super::*;
+    pub use crate::models::ScanSource;
     use crate::models::{
-        AccessState, PresetCategory, RootFileSummary, ScanMode, ScanSource, TreeNode,
+        AccessState, PresetCategory, RootFileSummary, ScanMode, TreeNode,
     };
     use crate::scanner::{ScanEngine, ScanOutcome};
     use std::collections::{HashMap, VecDeque};
@@ -1362,5 +1740,199 @@ mod args_tests {
 
         assert!(is_mft_helper_start(&strings(&["dayu.exe", "--mft-helper"])));
         assert!(!is_mft_helper_start(&strings(&["dayu.exe", "--elevated-scan"])));
+    }
+}
+
+#[cfg(test)]
+mod connection_tests {
+    use super::*;
+    use crate::helper::test_support::*;
+    use std::net::TcpListener;
+    use std::sync::atomic::AtomicUsize;
+
+    struct MockEchoScanner;
+
+    impl HelperScanner for MockEchoScanner {
+        fn run_mft(
+            &self,
+            _cfg: Config,
+            _migrations: Vec<Migration>,
+            _excluded_paths: Vec<String>,
+            cancel: Arc<AtomicBool>,
+            on_progress: Arc<dyn Fn(ScanProgressEvent) + Send + Sync>,
+        ) -> Result<(TreeStore, ScanDiagnostics), ScanDriveError> {
+            on_progress(ScanProgressEvent {
+                scanned_records: 5,
+                scanned_dirs: 0,
+                scanned_files: 0,
+                estimated_record_slots: 10,
+                current_phase: crate::models::CurrentPhase::ReadingMft,
+            });
+            if cancel.load(Ordering::Relaxed) {
+                return Err(ScanDriveError::Cancelled);
+            }
+            Ok((test_store("helper-mft", ScanSource::Mft), test_diagnostics()))
+        }
+    }
+
+    struct MockSlowScanner {
+        ignore_cancel: bool,
+        spin_ms: u64,
+    }
+
+    impl HelperScanner for MockSlowScanner {
+        fn run_mft(
+            &self,
+            _cfg: Config,
+            _migrations: Vec<Migration>,
+            _excluded_paths: Vec<String>,
+            cancel: Arc<AtomicBool>,
+            _on_progress: Arc<dyn Fn(ScanProgressEvent) + Send + Sync>,
+        ) -> Result<(TreeStore, ScanDiagnostics), ScanDriveError> {
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_millis(self.spin_ms) {
+                if !self.ignore_cancel && cancel.load(Ordering::Relaxed) {
+                    return Err(ScanDriveError::Cancelled);
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+            if cancel.load(Ordering::Relaxed) {
+                return Err(ScanDriveError::Cancelled);
+            }
+            Ok((test_store("slow-done", ScanSource::Mft), test_diagnostics()))
+        }
+    }
+
+    fn connect_pair(
+        token: &str,
+        scanner: Arc<dyn HelperScanner>,
+        grace: Duration,
+    ) -> (Arc<HelperConnection>, thread::JoinHandle<HelperLoopExit>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let expected_token = token.to_string();
+        let send_token = token.to_string();
+
+        let server_handle = thread::spawn(move || {
+            let client_side = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            run_helper_loop_with_token(
+                client_side,
+                send_token,
+                scanner,
+                0,
+                Duration::from_secs(30),
+                Duration::from_secs(3),
+            )
+        });
+
+        let (mut host_stream, _) = listener.accept().unwrap();
+        drop(listener);
+        host_stream.set_nodelay(true).unwrap();
+        complete_host_handshake(&mut host_stream, &expected_token, Duration::from_secs(3)).unwrap();
+        let conn = HelperConnection::from_authenticated_stream_with_grace(host_stream, None, grace);
+        (conn, server_handle)
+    }
+
+    #[test]
+    fn host_handshake_rejects_wrong_token() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let h = thread::spawn(move || {
+            let mut s = TcpStream::connect(addr).unwrap();
+            write_frame(&mut s, &HelperToHost::Hello { token: "evil".into() }).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut buf = [0u8; 16];
+            match s.read(&mut buf) {
+                Ok(0) | Err(_) => true,
+                Ok(_) => false,
+            }
+        });
+        let (mut accepted, _) = listener.accept().unwrap();
+        let err = complete_host_handshake(&mut accepted, "good-token", Duration::from_secs(2)).unwrap_err();
+        assert!(err.contains("token"), "错误信息应提示 token: {err}");
+        drop(accepted);
+        assert!(h.join().unwrap(), "token 不匹配时主进程必须关闭连接");
+    }
+
+    #[test]
+    fn connection_runs_scan_receives_progress_and_tree_twice() {
+        let (conn, server) = connect_pair("tok-ok", Arc::new(MockEchoScanner), Duration::from_secs(5));
+        for _ in 0..2 {
+            let progressed = Arc::new(AtomicUsize::new(0));
+            let pg = progressed.clone();
+            let res = conn
+                .run_scan(
+                    test_config(),
+                    vec![],
+                    vec![],
+                    Arc::new(AtomicBool::new(false)),
+                    Arc::new(move |_| {
+                        pg.fetch_add(1, Ordering::Relaxed);
+                    }),
+                )
+                .unwrap();
+            match res {
+                HelperScanOutcome::Complete { store, diagnostics } => {
+                    assert_eq!(store.scan_id(), "helper-mft");
+                    assert_eq!(diagnostics.scanned_records, 10);
+                }
+                other => panic!("期望 Complete，实际 {other:?}"),
+            }
+            assert_eq!(progressed.load(Ordering::Relaxed), 1);
+        }
+
+        conn.shutdown();
+        let exit = server.join().unwrap();
+        assert!(exit == HelperLoopExit::Shutdown || exit == HelperLoopExit::Eof);
+    }
+
+    #[test]
+    fn connection_cancel_forwards_cancel_frame_and_returns_cancelled() {
+        let slow = Arc::new(MockSlowScanner { ignore_cancel: false, spin_ms: 5_000 });
+        let (conn, server) = connect_pair("t", slow, Duration::from_secs(5));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let c2 = cancel.clone();
+        let conn2 = Arc::clone(&conn);
+        let res = thread::spawn(move || {
+            conn2.run_scan(test_config(), vec![], vec![], c2, Arc::new(|_| {}))
+        });
+        thread::sleep(Duration::from_millis(80));
+        cancel.store(true, Ordering::Relaxed);
+        let out = res.join().unwrap();
+        assert!(matches!(out, Err(HelperCallError::CancelledByUser)), "实际: {out:?}");
+        assert!(!conn.is_closed(), "helper 正常响应取消时不应断开连接，可继续复用");
+        conn.shutdown();
+        let _ = server.join().unwrap();
+    }
+
+    #[test]
+    fn connection_cancel_disconnects_when_helper_ignores_cancel() {
+        let stubborn = Arc::new(MockSlowScanner { ignore_cancel: true, spin_ms: 30_000 });
+        let (conn, server) = connect_pair("t", stubborn, Duration::from_millis(300));
+        let cancel = Arc::new(AtomicBool::new(true));
+        let start = Instant::now();
+        let out = conn.run_scan(test_config(), vec![], vec![], cancel, Arc::new(|_| {}));
+        assert!(matches!(out, Err(HelperCallError::CancelledByUser)));
+        assert!(start.elapsed() < Duration::from_secs(3), "应在短超时后断开而不是死等");
+        assert!(conn.is_closed());
+        drop(conn);
+        let exit = server.join().unwrap();
+        assert!(matches!(exit, HelperLoopExit::Eof | HelperLoopExit::IoError));
+    }
+
+    #[test]
+    fn connection_disconnect_notifies_in_flight_scan_immediately() {
+        let slow = Arc::new(MockSlowScanner { ignore_cancel: true, spin_ms: 3_000 });
+        let (conn, server) = connect_pair("t", slow, Duration::from_secs(5));
+        let c2 = Arc::clone(&conn);
+        let h = thread::spawn(move || {
+            c2.run_scan(test_config(), vec![], vec![], Arc::new(AtomicBool::new(false)), Arc::new(|_| {}))
+        });
+        thread::sleep(Duration::from_millis(50));
+        conn.disconnect();
+        let res = h.join().unwrap();
+        assert!(matches!(res, Err(HelperCallError::Disconnected)), "实际: {res:?}");
+        drop(conn);
+        let _ = server.join().unwrap();
     }
 }
