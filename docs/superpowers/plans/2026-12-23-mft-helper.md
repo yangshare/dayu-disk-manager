@@ -1,6 +1,6 @@
 # 隐藏提权 Helper 替代“MFT 扫描重启窗口” 实现计划
 
-> **面向 AI 代理的工作者：** 必需子技能：使用 superpowers:subagent-driven-development（推荐）或 superpowers:executing-plans 逐任务实现此计划。步骤使用复选框（`- [ ]`）语法来跟踪进度。
+> **面向 AI 代理的工作者：** 必需子技能：使用 superpowers:subagent-driven-development（推荐）或 superpowers:executing-plans 逐任务实现此计划。步骤使用复选框（`- [x]`）语法来跟踪进度。
 
 **目标：** 非管理员点“开始扫描”需要 MFT 时，不关闭/重载主窗口，由隐藏提权 helper 进程完成只读 MFT 扫描；首次弹一次 UAC 后本次运行内复用，拒绝 UAC 则自动本地降级 Filesystem，主进程退出时 helper 自动退出不残留。
 
@@ -52,7 +52,7 @@
 - 修改：`src-tauri/src/scanner.rs:1-5`、`src-tauri/src/scanner.rs:1221-1235`
 - 测试：`src-tauri/src/scanner.rs` 中包含 `fn migration(id: &str, source: &str, status: MigrationStatus)` 与 `migration_fixture_store` 的那个 `mod tests`（约第 4100 行起的模块，若嵌套在 `mod tree_store_tests` 内就放同一模块末尾）
 
-- [ ] **步骤 1：编写失败的序列化往返测试**
+- [x] **步骤 1：编写失败的序列化往返测试**
 
 在 `src-tauri/src/scanner.rs` 里 `fn migration(id: &str, source: &str, status: MigrationStatus) -> Migration`（约 4136 行）所在的测试模块末尾 `}` 之前加入以下测试（完全自包含构造 `Migration` 与 `RootFileSummary`，不依赖同模块私有 helper）：
 
@@ -206,12 +206,12 @@
     }
 ```
 
-- [ ] **步骤 2：运行测试验证失败**
+- [x] **步骤 2：运行测试验证失败**
 
 运行：`cargo test --manifest-path src-tauri/Cargo.toml tree_store_serde_roundtrip_preserves_queries_and_patch`
 预期：编译失败，报错 `TreeStore: Serialize is not implemented` / `TreeStore: Deserialize is not implemented`。
 
-- [ ] **步骤 3：编写最少实现代码**
+- [x] **步骤 3：编写最少实现代码**
 
 1. `src-tauri/src/scanner.rs` 顶部 use 区加：
 
@@ -244,12 +244,12 @@ pub struct TreeStore {
 ] }
 ```
 
-- [ ] **步骤 4：运行测试验证通过**
+- [x] **步骤 4：运行测试验证通过**
 
 运行：`cargo test --manifest-path src-tauri/Cargo.toml tree_store_serde_roundtrip_preserves_queries_and_patch`
 预期：PASS（`1 passed`）。
 
-- [ ] **步骤 5：Commit**
+- [x] **步骤 5：Commit**
 
 ```powershell
 git add src-tauri/Cargo.toml src-tauri/Cargo.lock src-tauri/src/scanner.rs
@@ -265,7 +265,7 @@ git push origin dev
 - 创建：`src-tauri/src/helper.rs`
 - 修改：`src-tauri/src/lib.rs:1-15`
 
-- [ ] **步骤 1：声明模块、写协议与帧编解码实现及单元测试**
+- [x] **步骤 1：声明模块、写协议与帧编解码实现及单元测试**
 
 在 `src-tauri/src/lib.rs` 中 `pub mod history;` 下一行加：
 
@@ -676,12 +676,12 @@ mod frame_tests {
 
 注意：Rust 允许先用后编译时同文件定义项顺序无关，但 TDD 语义上本步 `read_frame` 已写好，测试应直接通过——为了遵循 TDD“先看失败”的节奏，可以先只写协议类型与 `test_support` 和 `frame_tests`，把 `encode_frame`/`write_frame`/`read_frame` 函数体临时写 `todo!()` 跑一次确认 4 个测试全 FAIL（panic `not yet implemented`），再填入上面的实现确认全 PASS。`test_support` 因暂时未被 `frame_tests` 之外的代码用，模块上已加 `#[allow(dead_code)]`。
 
-- [ ] **步骤 2：运行测试验证**
+- [x] **步骤 2：运行测试验证**
 
 运行：`cargo test --manifest-path src-tauri/Cargo.toml helper::frame_tests`
 预期：若先写 `todo!()` 桩则 4 个测试 FAIL；填入实现后 4 个测试全部 PASS。
 
-- [ ] **步骤 3：Commit**
+- [x] **步骤 3：Commit**
 
 ```powershell
 git add src-tauri/src/helper.rs src-tauri/src/lib.rs
@@ -696,7 +696,7 @@ git push origin dev
 **文件：**
 - 修改：`src-tauri/src/helper.rs`（在 `read_exact_or_eof` 之后、`test_support` 之前插入生产代码；在文件末尾追加 `loop_tests`）
 
-- [ ] **步骤 1：编写失败的 `run_helper_loop` 测试**
+- [x] **步骤 1：编写失败的 `run_helper_loop` 测试**
 
 在 `src-tauri/src/helper.rs` 末尾追加：
 
@@ -1077,12 +1077,12 @@ mod loop_tests {
 }
 ```
 
-- [ ] **步骤 2：运行测试验证失败**
+- [x] **步骤 2：运行测试验证失败**
 
 运行：`cargo test --manifest-path src-tauri/Cargo.toml helper::loop_tests`
 预期：编译失败，报 `cannot find trait HelperScanner` / `cannot find function run_helper_loop_with_token` / `cannot find type HelperLoopExit` / `cannot find type RealHelperScanner`。
 
-- [ ] **步骤 3：实现 `HelperScanner`、`RealHelperScanner` 与 `run_helper_loop`**
+- [x] **步骤 3：实现 `HelperScanner`、`RealHelperScanner` 与 `run_helper_loop`**
 
 在 `src-tauri/src/helper.rs` 的 `read_exact_or_eof` 函数之后、`#[cfg(test)] pub(crate) mod test_support` 之前插入（若顶部已有 `use std::sync::Arc` / `AtomicBool` / `Ordering`，下面只补缺少的 `use`）：
 
@@ -1498,12 +1498,12 @@ fn handle_host_message(
 
 注意上面 `run_helper_loop` 三参数版本传了空字符串 token，但 `run_helper_loop_with_token` 里现在**无条件发送 `Hello { token }`**——当 `run_helper_loop` 三参版被外部调用时也会发 `Hello { token: "" }`。规格 `run_helper_loop(stream, scanner, parent_pid)` 的签名本来就没有 token，生产 `run_from_args` 调用 `run_helper_loop_with_token(stream, parsed.token, ...)` 传入真实 token；三参版 `run_helper_loop` 保留用于满足规格函数签名（内部转调 `run_helper_loop_with_token` 并传空 token，测试不走三参版、都走带 token 的版本）。这样规格签名与测试都满足，行为一致无歧义。
 
-- [ ] **步骤 4：运行测试验证通过**
+- [x] **步骤 4：运行测试验证通过**
 
 运行：`cargo test --manifest-path src-tauri/Cargo.toml helper::`
 预期：`frame_tests`（4 个）与 `loop_tests`（7 个）全部 PASS。
 
-- [ ] **步骤 5：Commit**
+- [x] **步骤 5：Commit**
 
 ```powershell
 git add src-tauri/src/helper.rs
@@ -1519,7 +1519,7 @@ git push origin dev
 - 修改：`src-tauri/src/helper.rs`
 - 修改：`src-tauri/src/main.rs`
 
-- [ ] **步骤 1：编写参数解析测试**
+- [x] **步骤 1：编写参数解析测试**
 
 在 `src-tauri/src/helper.rs` 末尾追加：
 
@@ -1582,12 +1582,12 @@ mod args_tests {
 }
 ```
 
-- [ ] **步骤 2：运行测试验证失败**
+- [x] **步骤 2：运行测试验证失败**
 
 运行：`cargo test --manifest-path src-tauri/Cargo.toml helper::args_tests`
 预期：编译失败，报 `cannot find function parse_helper_args` / `is_mft_helper_start`。
 
-- [ ] **步骤 3：实现参数解析、`FreeConsole`、父进程监控与 `run_from_args`；改 `main.rs`**
+- [x] **步骤 3：实现参数解析、`FreeConsole`、父进程监控与 `run_from_args`；改 `main.rs`**
 
 在 `src-tauri/src/helper.rs` 中（放在 `handle_host_message` 函数之后）追加：
 
@@ -1752,12 +1752,12 @@ fn main() {
 }
 ```
 
-- [ ] **步骤 4：运行测试验证通过**
+- [x] **步骤 4：运行测试验证通过**
 
 运行：`cargo test --manifest-path src-tauri/Cargo.toml helper::args_tests` 与 `cargo check --manifest-path src-tauri/Cargo.toml --bins`
 预期：测试 PASS，`main.rs` 编译无 error（`PROCESS_SYNCHRONIZE`、`INFINITE` 已在前面核实位于 `windows::Win32::System::Threading`）。
 
-- [ ] **步骤 5：Commit**
+- [x] **步骤 5：Commit**
 
 ```powershell
 git add src-tauri/src/helper.rs src-tauri/src/main.rs
@@ -1772,7 +1772,7 @@ git push origin dev
 **文件：**
 - 修改：`src-tauri/src/helper.rs`
 
-- [ ] **步骤 1：编写失败的 `HelperConnection` 测试**
+- [x] **步骤 1：编写失败的 `HelperConnection` 测试**
 
 在 `src-tauri/src/helper.rs` 末尾追加：
 
@@ -1972,12 +1972,12 @@ mod connection_tests {
 }
 ```
 
-- [ ] **步骤 2：运行测试验证失败**
+- [x] **步骤 2：运行测试验证失败**
 
 运行：`cargo test --manifest-path src-tauri/Cargo.toml helper::connection_tests`
 预期：编译失败，报 `cannot find function complete_host_handshake` / `cannot find type HelperConnection` / `cannot find type HelperCallError`。
 
-- [ ] **步骤 3：实现 `complete_host_handshake`、`ChildProcessHandle`、`HelperCallError` 与 `HelperConnection`**
+- [x] **步骤 3：实现 `complete_host_handshake`、`ChildProcessHandle`、`HelperCallError` 与 `HelperConnection`**
 
 在 `src-tauri/src/helper.rs` 中 `run_from_args` 之后追加（注意 `TcpListener` 若顶部已 `use std::net::TcpStream`，这里补 `TcpListener` 与 `Shutdown` 即可，避免重复 import）：
 
@@ -2364,12 +2364,12 @@ impl Drop for HelperConnection {
 
 还有一个心跳线程细节需要确认：心跳线程捕获的是 `Weak<HelperConnection>`（`weak_hb`），`stop_tx` 存在 `conn.heartbeat_stop_tx` 里，因此当外部所有 `Arc<HelperConnection>` 释放后，`Drop` 发送 `()` 并让 `stop_rx` 收到 `Ok(())` 或后续 `Disconnected`，线程立即退出，不会泄漏。同时 reader 线程也持有 `weak`，若连接断开/对端 EOF 立即 break；若连接半开且外部 `Arc` 已全释放，`HelperConnection::drop` 调用 `shutdown(Shutdown::Both)` 会让 reader 线程的 `read` 立即返回 0，reader 线程随即退出。两个后台线程生命周期都严格收束。
 
-- [ ] **步骤 4：运行测试验证通过**
+- [x] **步骤 4：运行测试验证通过**
 
 运行：`cargo test --manifest-path src-tauri/Cargo.toml helper::`
 预期：`frame_tests`、`loop_tests`、`args_tests`、`connection_tests` 全部 PASS。
 
-- [ ] **步骤 5：Commit**
+- [x] **步骤 5：Commit**
 
 ```powershell
 git add src-tauri/src/helper.rs
@@ -2387,7 +2387,7 @@ git push origin dev
 - 修改：`src-tauri/src/lib.rs:56-65`
 - 修改：`src-tauri/src/commands.rs:872-881`（仅 `temp_app_state` 补字段）
 
-- [ ] **步骤 1：编写失败的 `HelperManager` 状态机测试**
+- [x] **步骤 1：编写失败的 `HelperManager` 状态机测试**
 
 在 `src-tauri/src/helper.rs` 末尾追加：
 
@@ -2633,12 +2633,12 @@ mod manager_tests {
 }
 ```
 
-- [ ] **步骤 2：运行测试验证失败**
+- [x] **步骤 2：运行测试验证失败**
 
 运行：`cargo test --manifest-path src-tauri/Cargo.toml helper::manager_tests`
 预期：编译失败，报 `cannot find type HelperLauncher` / `HelperManager` / `win32_code_from_hresult` / `ManualLaunchOutcome` / `HelperSessionKind`。
 
-- [ ] **步骤 3：实现 `HelperLauncher`、`Win32HelperLauncher`、`HelperManager` 并接入 `AppState`**
+- [x] **步骤 3：实现 `HelperLauncher`、`Win32HelperLauncher`、`HelperManager` 并接入 `AppState`**
 
 在 `src-tauri/src/helper.rs` 中（放在 `impl Drop for HelperConnection` 之后、`#[cfg(test)] mod ...` 之前）追加：
 
@@ -3040,12 +3040,12 @@ impl HelperManager {
             )),
 ```
 
-- [ ] **步骤 4：运行测试验证通过**
+- [x] **步骤 4：运行测试验证通过**
 
 运行：`cargo test --manifest-path src-tauri/Cargo.toml helper::` 与 `cargo test --manifest-path src-tauri/Cargo.toml --lib commands::`
 预期：`helper::` 全部 PASS（含 `manager_tests` 8 个），`commands::` 现有测试全部 PASS。
 
-- [ ] **步骤 5：Commit**
+- [x] **步骤 5：Commit**
 
 ```powershell
 git add src-tauri/src/helper.rs src-tauri/src/app_state.rs src-tauri/src/lib.rs src-tauri/src/commands.rs
@@ -3078,7 +3078,7 @@ git push origin dev
        - `Declined`（UAC 取消或此前已 Declined）/ `Failed`（非取消启动失败/超时）→ 若 `cancel` 为 true 返回 `Cancelled`，否则本地 `engine.run(ScanMode::Filesystem, ...)`；
        - `CancelledByLocal` → `Err(ScanDriveError::Cancelled)`。
 
-- [ ] **步骤 1：编写失败的 `scan_drive_impl` helper 分流集成测试**
+- [x] **步骤 1：编写失败的 `scan_drive_impl` helper 分流集成测试**
 
 在 `src-tauri/src/commands.rs` 文件末尾追加：
 
@@ -3701,12 +3701,12 @@ mod helper_dispatch_tests {
 
 并且把 `helper_mid_scan_disconnect_falls_back_to_filesystem` 开头那段无用的 `struct CrashScanner ... let _ = CrashScanner;` 删掉，直接从 `let listener = TcpListener::bind("127.0.0.1:0").unwrap();` 开始。
 
-- [ ] **步骤 2：运行测试验证失败**
+- [x] **步骤 2：运行测试验证失败**
 
 运行：`cargo test --manifest-path src-tauri/Cargo.toml helper_dispatch_tests`
 预期：编译失败（因为 `use crate::helper::{... HelperSessionKind}` 在还没接入分流时仍存在但测试行为失败）——更精确地说，上面的 import 都已存在，编译会通过，但 helper 分流相关断言会失败（例如 `first_auto_launches_once...` 会报 `ScriptedEngine 结果队列耗尽` 或断言 panic，因为旧代码仍直接跑本地引擎）。这正是 TDD 期待的 FAIL！
 
-- [ ] **步骤 3：实现 `run_scan_dispatch`、`try_helper_scan_sync` 并接入 `scan_drive_impl`**
+- [x] **步骤 3：实现 `run_scan_dispatch`、`try_helper_scan_sync` 并接入 `scan_drive_impl`**
 
 在 `src-tauri/src/commands.rs` 中，把 `scan_drive_impl` 里 `let engine = ...` 到 `task_result` 定义的那段（第 213-230 行）改为：
 
@@ -3923,12 +3923,12 @@ fn run_scan_dispatch(
 
 检查一个边界：`manager_dead_ready_connection_is_cleaned_and_relaunched` 等测试里如果 `state.current_scan` 旧快照存在，helper 失败转 `Failed` 后本地跑 `Filesystem` 成功会更新 `current_scan` 为新 store；而 `FastScanUnavailable` 和 `Cancelled` 走原有 `map` 分支，不会覆盖 `current_scan`（符合原测试 `fast_scan_failure_preserves_old_snapshot` / `cancelled_preserves_old_snapshot` 语义）。
 
-- [ ] **步骤 4：运行全部后端测试确认通过**
+- [x] **步骤 4：运行全部后端测试确认通过**
 
 运行：`cargo test --manifest-path src-tauri/Cargo.toml`
 预期：所有 lib 单测（含既有 `commands::tests`、全部 `helper::` 测试、`helper_dispatch_tests` 12 个测试）与集成测试（`scan_contract_dump`、`smoke` 等）全部 PASS。
 
-- [ ] **步骤 5：Commit**
+- [x] **步骤 5：Commit**
 
 ```powershell
 git add src-tauri/src/commands.rs
@@ -3944,7 +3944,7 @@ git push origin dev
 - 修改：`src/stores/scan.ts:1-17`、`src/stores/scan.ts:235-253`
 - 修改：`src/stores/scan.test.ts:142-174`
 
-- [ ] **步骤 1：先写失败的前端测试**
+- [x] **步骤 1：先写失败的前端测试**
 
 在 `src/stores/scan.test.ts` 中，把第 142-174 行原来的这 3 个测试：
 
@@ -3993,12 +3993,12 @@ git push origin dev
   })
 ```
 
-- [ ] **步骤 2：运行测试确认失败**
+- [x] **步骤 2：运行测试确认失败**
 
 运行：`pnpm test -- src/stores/scan.test.ts`（vitest 兼容 `pnpm test src/stores/scan.test.ts`，若 `--` 导致过滤失效就用 `pnpm exec vitest run src/stores/scan.test.ts`）。
 预期：第一个新测试 FAIL（现有代码调用 `confirm` 和 `restartElevated`，导致 `restartElevated` 被调用 1 次、`scanDrive` 只调 1 次而断言期望 2 次）。
 
-- [ ] **步骤 3：修改 `src/stores/scan.ts` 实现静默降级**
+- [x] **步骤 3：修改 `src/stores/scan.ts` 实现静默降级**
 
 1. 删除第 4 行：
 
@@ -4026,7 +4026,7 @@ const appWindow = isTauri() ? getCurrentWindow() : null
 
 `userConfirm` 保留给下方 `FastScanUnavailable` 使用，不删。`failureDescription` 不动。`scheduleAutoRescan` 保持 `void scan('mft')` 不动。`src/App.vue`、`src/ipc/invoke.ts`、`src/views/MigrateView.vue` 全部不动。
 
-- [ ] **步骤 4：运行测试与构建验证通过**
+- [x] **步骤 4：运行测试与构建验证通过**
 
 PowerShell 依次运行：
 
@@ -4037,7 +4037,7 @@ PowerShell 依次运行：
 3. `cargo test --manifest-path src-tauri/Cargo.toml`
    预期：全部 PASS（含 `scan_contract_dump` 契约测试）。
 
-- [ ] **步骤 5：Commit**
+- [x] **步骤 5：Commit**
 
 ```powershell
 git add src/stores/scan.ts src/stores/scan.test.ts
