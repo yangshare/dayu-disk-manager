@@ -302,6 +302,7 @@ struct RunningScan {
 
 enum VssCmd {
     Release,
+    KeepAlive,
 }
 
 struct HelperVssEntry {
@@ -607,6 +608,9 @@ fn handle_host_message(
     match msg {
         HostToHelper::Ping => {
             let _ = send_to_host(writer, &HelperToHost::Pong);
+            for entry in snapshot_sessions.values() {
+                let _ = entry.cmd_tx.send(VssCmd::KeepAlive);
+            }
             LoopControl::Continue
         }
         HostToHelper::Shutdown => LoopControl::Break(HelperLoopExit::Shutdown),
@@ -808,10 +812,22 @@ fn handle_create_snapshot(
                 let _ = done_tx.send(());
                 return;
             }
-            match cmd_rx.recv_timeout(max_hold) {
-                Ok(VssCmd::Release) | Err(RecvTimeoutError::Disconnected) => {}
-                Err(RecvTimeoutError::Timeout) => {
+            let mut deadline = Instant::now() + max_hold;
+            loop {
+                let now = Instant::now();
+                if now >= deadline {
                     log::info!("[mft-helper] 快照会话 {session_id} 超过保持时限，自动释放");
+                    break;
+                }
+                match cmd_rx.recv_timeout(deadline - now) {
+                    Ok(VssCmd::Release) | Err(RecvTimeoutError::Disconnected) => break,
+                    Ok(VssCmd::KeepAlive) => {
+                        deadline = Instant::now() + max_hold;
+                    }
+                    Err(RecvTimeoutError::Timeout) => {
+                        log::info!("[mft-helper] 快照会话 {session_id} 超过保持时限，自动释放");
+                        break;
+                    }
                 }
             }
             drop(resource);
@@ -989,7 +1005,7 @@ pub fn run_from_args() -> i32 {
     }
 }
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{Shutdown, TcpListener};
 use std::sync::atomic::{AtomicU64, AtomicUsize};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -1112,6 +1128,8 @@ pub struct HelperConnection {
     pending: Mutex<HashMap<u64, mpsc::Sender<HelperToHost>>>,
     next_vss_session_id: AtomicU64,
     pending_snapshots: Mutex<HashMap<u64, mpsc::Sender<HelperToHost>>>,
+    active_snapshots: Mutex<HashSet<u64>>,
+    pending_disconnect: AtomicBool,
     in_flight: AtomicUsize,
     closed: AtomicBool,
     cancel_grace: Duration,
@@ -1141,6 +1159,8 @@ impl HelperConnection {
             pending: Mutex::new(HashMap::new()),
             next_vss_session_id: AtomicU64::new(1),
             pending_snapshots: Mutex::new(HashMap::new()),
+            active_snapshots: Mutex::new(HashSet::new()),
+            pending_disconnect: AtomicBool::new(false),
             in_flight: AtomicUsize::new(0),
             closed: AtomicBool::new(false),
             cancel_grace,
@@ -1291,13 +1311,35 @@ impl HelperConnection {
                     .cloned();
                 if let Some(tx) = tx {
                     let _ = tx.send(HelperToHost::SnapshotReleased { session_id });
+                } else {
+                    log::warn!(
+                        "[dayu] 收到非预期或迟到的 SnapshotReleased（session_id={session_id}）"
+                    );
                 }
             }
         }
     }
 
+    fn has_active_snapshots(&self) -> bool {
+        !self
+            .active_snapshots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+    }
+
+    fn close_if_deferred(&self) {
+        if self.pending_disconnect.load(Ordering::Relaxed) && !self.has_active_snapshots() {
+            self.handle_transport_dead();
+        }
+    }
+
     fn handle_transport_dead(&self) {
         self.closed.store(true, Ordering::Relaxed);
+        self.active_snapshots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         self.pending
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1315,11 +1357,19 @@ impl HelperConnection {
     }
 
     pub fn disconnect(&self) {
+        if self.has_active_snapshots() {
+            // 仍有主进程持有的远端快照租约：只标记延迟关闭，保持 TCP 让快照继续可用；
+            // 最后一个租约 release_snapshot_remote 结束后真正关闭连接。
+            self.pending_disconnect.store(true, Ordering::Relaxed);
+            return;
+        }
         self.handle_transport_dead();
     }
 
     pub fn shutdown(&self) {
-        let _ = self.send_host_msg(&HostToHelper::Shutdown);
+        if !self.has_active_snapshots() {
+            let _ = self.send_host_msg(&HostToHelper::Shutdown);
+        }
         self.disconnect();
     }
 
@@ -1473,6 +1523,10 @@ impl HelperConnection {
             match rx.recv_timeout(wait) {
                 Ok(HelperToHost::SnapshotReady { device_path, .. }) => {
                     self.remove_pending_snapshot(session_id);
+                    self.active_snapshots
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(session_id);
                     return Ok(RemoteSnapshot {
                         session_id,
                         device_path,
@@ -1497,6 +1551,10 @@ impl HelperConnection {
     /// 先注册 sender 再发请求，保证极快到达的确认不会漏收；幂等，重复调用安全。
     pub fn release_snapshot_remote(&self, session_id: u64, grace: Duration) {
         if self.is_closed() {
+            self.active_snapshots
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&session_id);
             return;
         }
         let (tx, rx) = mpsc::channel::<HelperToHost>();
@@ -1532,6 +1590,11 @@ impl HelperConnection {
             log::debug!("[dayu] 等待 helper 确认释放快照超时（session_id={session_id}）");
         }
         self.remove_pending_snapshot(session_id);
+        self.active_snapshots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&session_id);
+        self.close_if_deferred();
     }
 }
 
@@ -3508,6 +3571,34 @@ mod vss_tests {
         let exit = h.handle.join().unwrap();
         assert_eq!(exit, HelperLoopExit::IdleTimeout);
     }
+
+    #[test]
+    fn ping_renews_snapshot_hold_and_timeout_still_reclaims_when_ping_stops() {
+        let provider = Arc::new(MockVssProvider::ok(DEVICE));
+        let mut h = spawn_vss_helper(provider.clone(), Duration::from_millis(700), Duration::from_secs(30));
+        assert!(matches!(
+            create_session(&mut h, 1, r"C:\"),
+            HelperToHost::SnapshotReady { .. }
+        ));
+        // 1.2s > 700ms：持续发 Ping 心跳时不应超时回收
+        for _ in 0..8 {
+            thread::sleep(Duration::from_millis(150));
+            write_frame(&mut h.client, &HostToHelper::Ping).unwrap();
+            assert!(matches!(
+                read_msg(&mut h.client, Duration::from_secs(2)),
+                HelperToHost::Pong
+            ));
+        }
+        assert_eq!(provider.drop_count(), 0, "心跳存活期间快照不得被超时回收");
+        // 停止发 Ping：700ms 后超时兜底仍应回收
+        match read_msg(&mut h.client, Duration::from_secs(3)) {
+            HelperToHost::SnapshotReleased { session_id } => assert_eq!(session_id, 1),
+            other => panic!("期望超时自动 SnapshotReleased，实际 {other:?}"),
+        }
+        wait_until(Duration::from_secs(2), || provider.drop_count() == 1);
+        write_frame(&mut h.client, &HostToHelper::Shutdown).unwrap();
+        let _ = h.handle.join().unwrap();
+    }
 }
 
 #[cfg(test)]
@@ -3620,6 +3711,26 @@ mod vss_connection_tests {
         }
         assert_eq!(provider.drop_count(), 1, "取消后 helper 必须收到 ReleaseSnapshot 并释放快照");
         conn.shutdown();
+        let _ = server.join().unwrap();
+    }
+
+    #[test]
+    fn disconnect_defers_transport_close_until_last_snapshot_released() {
+        let provider = Arc::new(MockVssProvider::ok(DEVICE));
+        let (conn, server) = connect_vss_pair(provider.clone(), Duration::from_secs(10));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let remote = conn
+            .create_snapshot_remote(r"C:\", &cancel, Duration::from_secs(5))
+            .unwrap();
+
+        // 模拟并发扫描失败触发 invalidate_connection -> conn.disconnect()
+        conn.disconnect();
+        assert!(!conn.is_closed(), "仍有活跃快照租约时不得立即关闭 TCP");
+
+        // 租约释放后快照被正常删除，且延迟关闭生效
+        conn.release_snapshot_remote(remote.session_id, Duration::from_secs(3));
+        assert_eq!(provider.drop_count(), 1, "快照必须在释放请求后被删除");
+        assert!(conn.is_closed(), "最后一个活跃租约释放后应完成延迟关闭");
         let _ = server.join().unwrap();
     }
 }

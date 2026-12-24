@@ -1762,9 +1762,9 @@ mod tests {
 
     // ===== VSS 模式下读源走快照、写源走原路径的集成断言 =====
     //
-    // 用 MockOps 记录实参：migrate_with_snapshot 传入一个“伪快照”——但 SnapshotGuard
-    // 无法在无 COM 环境下构造。因此改用 SrcResolver 的纯逻辑 + migrate(None) 的既有断言
-    // 覆盖非 VSS 路径；VSS 真实路径分流由 vss.rs 手动门控测试验证。
+    // 用 MockOps 记录实参：`migrate_with_snapshot` 现接收 `Option<&str>` 设备路径，
+    // 无需在无 COM 环境下构造 SnapshotGuard；`SrcResolver` 的映射逻辑由上面的纯逻辑
+    // 测试覆盖，本处保留非 VSS 路径断言；VSS 真实路径分流由 vss.rs 手动门控测试验证。
     // 此处补充：非 VSS 模式下 copy_tree 首参为 plan.src、rename 源改名首参为 plan.src。
 
     #[test]

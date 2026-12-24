@@ -220,7 +220,6 @@ mod tests {
     use std::sync::Mutex;
     use std::thread;
 
-    #[allow(dead_code)]
     enum Reply {
         Ready(Arc<HelperConnection>),
         Cancelled,
@@ -502,5 +501,24 @@ mod tests {
         assert_eq!(degraded.load(Ordering::SeqCst), 0);
         conn.shutdown();
         let _ = server.join().unwrap();
+    }
+
+    #[test]
+    fn launch_failed_returns_vss_error_without_degrade() {
+        let launcher = StubLauncher::new(vec![Reply::Failed("启动超时".into())]);
+        let mgr = Arc::new(HelperManager::with_launcher(launcher.clone(), Arc::new(|| false)));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let degraded = Arc::new(AtomicUsize::new(0));
+        let progress = Arc::new(Mutex::new(Vec::new()));
+        let err = match run_acquire(&mgr, true, &cancel, &degraded, &progress) {
+            Err(e) => e,
+            Ok(_) => panic!("启动失败应返回错误"),
+        };
+        match err {
+            AppError::Vss(msg) => assert!(msg.contains("管理员快照服务启动失败"), "msg={msg}"),
+            other => panic!("期望 AppError::Vss，实际 {other:?}"),
+        }
+        assert_eq!(degraded.load(Ordering::SeqCst), 0);
+        assert_eq!(launcher.calls(), 1);
     }
 }
