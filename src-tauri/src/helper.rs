@@ -1213,9 +1213,7 @@ impl HelperConnection {
                         if c.closed.load(Ordering::Relaxed) {
                             break;
                         }
-                        if c.in_flight.load(Ordering::Relaxed) == 0 {
-                            let _ = c.send_host_msg(&HostToHelper::Ping);
-                        }
+                        let _ = c.send_host_msg(&HostToHelper::Ping);
                     }
                 }
             })
@@ -1329,7 +1327,7 @@ impl HelperConnection {
     }
 
     fn close_if_deferred(&self) {
-        if self.pending_disconnect.load(Ordering::Relaxed) && !self.has_active_snapshots() {
+        if self.pending_disconnect.load(Ordering::SeqCst) && !self.has_active_snapshots() {
             self.handle_transport_dead();
         }
     }
@@ -1357,13 +1355,10 @@ impl HelperConnection {
     }
 
     pub fn disconnect(&self) {
-        if self.has_active_snapshots() {
-            // 仍有主进程持有的远端快照租约：只标记延迟关闭，保持 TCP 让快照继续可用；
-            // 最后一个租约 release_snapshot_remote 结束后真正关闭连接。
-            self.pending_disconnect.store(true, Ordering::Relaxed);
-            return;
+        self.pending_disconnect.store(true, Ordering::SeqCst);
+        if !self.has_active_snapshots() {
+            self.handle_transport_dead();
         }
-        self.handle_transport_dead();
     }
 
     pub fn shutdown(&self) {
@@ -1555,6 +1550,7 @@ impl HelperConnection {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&session_id);
+            self.close_if_deferred();
             return;
         }
         let (tx, rx) = mpsc::channel::<HelperToHost>();
@@ -3731,6 +3727,28 @@ mod vss_connection_tests {
         conn.release_snapshot_remote(remote.session_id, Duration::from_secs(3));
         assert_eq!(provider.drop_count(), 1, "快照必须在释放请求后被删除");
         assert!(conn.is_closed(), "最后一个活跃租约释放后应完成延迟关闭");
+        let _ = server.join().unwrap();
+    }
+
+    #[test]
+    fn disconnect_deferred_until_all_snapshots_released_multi_session() {
+        let provider = Arc::new(MockVssProvider::ok(DEVICE));
+        let (conn, server) = connect_vss_pair(provider.clone(), Duration::from_secs(10));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let r1 = conn
+            .create_snapshot_remote(r"C:\", &cancel, Duration::from_secs(5))
+            .unwrap();
+        let r2 = conn
+            .create_snapshot_remote(r"D:\", &cancel, Duration::from_secs(5))
+            .unwrap();
+        conn.disconnect();
+        assert!(!conn.is_closed());
+        conn.release_snapshot_remote(r1.session_id, Duration::from_secs(3));
+        assert_eq!(provider.drop_count(), 1);
+        assert!(!conn.is_closed(), "仍有第二个租约存活时不应关闭 TCP");
+        conn.release_snapshot_remote(r2.session_id, Duration::from_secs(3));
+        assert_eq!(provider.drop_count(), 2);
+        assert!(conn.is_closed(), "全部租约释放后应关闭 TCP");
         let _ = server.join().unwrap();
     }
 }
