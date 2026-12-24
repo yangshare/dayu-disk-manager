@@ -144,13 +144,13 @@ pub trait SnapshotResource: Send {
 
 **helper 端 `VssSession`（每条快照一个专用工作线程 `vss-snapshot-{session_id}`）**：
 
-1. `run_helper_loop_with_token` 内增加参数 `vss_provider: Arc<dyn VssSnapshotProvider>`（生产 `RealVssProvider`，测试传 mock）与 `snapshot_idle_grace: Duration`（生产 10 分钟，测试可传短超时；内部转调时给 `run_helper_loop_with_token` 的现有调用加默认包装或同步更新现有测试调用点——为减少既有测试 churn，**保留现有 `run_helper_loop_with_token` 签名不变**，内部默认传 `RealVssProvider`（生产路径）或 `Arc<VssProviderHolder>`；新增内部 `run_helper_loop_inner(..., vss: VssLoopConfig)` 供测试注入 mock provider）。
+1. 拆出内部核心函数 `pub fn run_helper_loop_inner(stream: TcpStream, token: String, scanner: Arc<dyn HelperScanner>, parent_pid: u32, idle_timeout: Duration, handshake_timeout: Duration, vss_provider: Arc<dyn VssSnapshotProvider>, snapshot_max_hold: Duration) -> HelperLoopExit`。现有 `pub fn run_helper_loop_with_token(stream, token, scanner, parent_pid, idle_timeout, handshake_timeout)` **签名保持不变**（内部转调 `run_helper_loop_inner` 并传 `Arc::new(RealVssProvider)` 与 `Duration::from_secs(600)`），因此现有 `loop_tests` / `connection_tests` / `manager_tests` / `commands::helper_dispatch_tests` 调用点无需改动。生产 `run_from_args` 与新增 VSS 测试直接调用 `run_helper_loop_inner`（测试传 mock `vss_provider` 与短的 `snapshot_max_hold`）。
 2. 收到 `CreateSnapshot` 时，helper 主循环 spawn 一个专用线程（命名为 `vss-snapshot-<session_id>`），主循环立即继续 200ms 轮询 socket（**绝不阻塞主循环等 VSS COM 调用**）。
 3. 专用线程内部：
    - 调 `vss_provider.create(&volume_root)`；
    - 失败：通过 `send_to_host` 写 `SnapshotFailed { session_id, message }`，向 `done_tx` 发送完成信号，线程退出；
    - 成功：拿到 `resource`（`SnapshotGuard` 在栈上持有，所在单元就是本线程 MTA），通过 `send_to_host` 写 `SnapshotReady { session_id, device_path }`；
-   - 阻塞在 `cmd_rx.recv_timeout(max_hold_duration)`（生产 `max_hold_duration = 10 分钟`）：
+   - 阻塞在 `cmd_rx.recv_timeout(snapshot_max_hold)`（生产 `snapshot_max_hold = 10 分钟`）：
      - 收到 `VssCmd::Release` 或 channel `Disconnected`（如 helper 主循环 drop 了 sender）：直接 `drop(resource)`（**在本专用线程内**执行 `SnapshotGuard::drop` → `BackupComplete` + `DeleteSnapshots` + `Release` + `CoUninitialize`），写 `SnapshotReleased { session_id }`（尽力而为，忽略写失败），向 `done_tx` 发完成信号，线程退出；
      - `recv_timeout` 超时：同样 `drop(resource)` + 写 `SnapshotReleased { session_id }` + 通知 `done_tx` 退出（防主进程忘记释放的兜底）。
 4. helper 主循环维护 `snapshot_sessions: HashMap<u64, HelperVssEntry>`（存 `cmd_tx: Sender<VssCmd>`、`finished_rx: Receiver<()>`、`handle: Option<JoinHandle<()>>`）：
@@ -177,8 +177,13 @@ pub trait SnapshotResource: Send {
     - 收到 `SnapshotReady { device_path, .. }` → 移除 `pending_snapshots`，返回 `Ok(device_path)`；
     - 收到 `SnapshotFailed { message, .. }` → 移除 `pending_snapshots`，返回 `Err(HelperVssError::Failed(message))`；
     - channel 断开 / `is_closed()` / 总超时 → 尝试发 `ReleaseSnapshot` 后返回 `Err(HelperVssError::Disconnected)`（超时也算连接不可用，`disconnect()` 清理）。
+  - `dispatch_message` 增加路由分支：
+    - `SnapshotReady { session_id, .. }` / `SnapshotFailed { session_id, .. }` → 从 `pending_snapshots` 取出（仅 clone，不移除）对应 `session_id` 的 sender 并 `send`（由 `create_snapshot_remote` 收到后统一移除）；
+    - `SnapshotReleased { session_id }` → 从 `pending_snapshots` 查出对应 sender 并 `send`（由 `release_snapshot_remote` 在等完后移除）。
+  - 时序约束：`create_snapshot_remote` 在收到 `SnapshotReady` / `SnapshotFailed` 后、从函数返回前，必须先从 `pending_snapshots.remove(&session_id)`。之后 `release_snapshot_remote` 再次注册新 sender 才不会覆盖未清理的旧 sender。
+
 - `pub fn release_snapshot_remote(&self, session_id: u64, grace: Duration)`：
-  - 若 `!self.is_closed()`，先注册一个一次性 `rx` 到 `pending_snapshots`（匹配 `SnapshotReleased { session_id }` 时唤醒），写 `ReleaseSnapshot { session_id }`；
+  - 若 `!self.is_closed()`，**先**在 `pending_snapshots` 插入 `session_id -> tx`（覆盖防御性清除旧项），**再**写 `HostToHelper::ReleaseSnapshot { session_id }`（保证 `SnapshotReleased` 即使再快到达也不会在注册前漏掉）；
   - 最多等 `grace` 收 `SnapshotReleased`，超时忽略（仅 `log::debug`），最后清理 `pending_snapshots` 中的该项。幂等，重复调用安全。
 
 `HelperCallError` 旁新增：
@@ -224,11 +229,25 @@ impl VssLease {
 
 注意：`HelperVssLease` 里把 `device_path: String` 也存一份（`device_path(&self) -> &str` 直接返回引用，不必每次经网络问 helper）。
 
-`acquire_vss_lease`（同步函数，在 `spawn_blocking` 内调用）逻辑：
+`acquire_vss_lease` 签名（同步函数，在 `spawn_blocking` 内调用；参数全部借用闭包局部变量，不转移所有权）：
+
+```rust
+pub fn acquire_vss_lease(
+    helper_mgr: &Arc<crate::helper::HelperManager>,
+    enable_vss: bool,
+    target_path: &std::path::Path,
+    task_id: &str,
+    cancel: &Arc<std::sync::atomic::AtomicBool>,
+    on_progress: &dyn Fn(crate::models::ProgressEvent),
+    on_vss_degraded: &dyn Fn(),
+) -> crate::error::AppResult<Option<VssLease>>
+```
+
+`acquire_vss_lease` 逻辑：
 
 1. 若 `!enable_vss` → 返回 `Ok(None)`（不建快照也不降级提示）。
 2. 校验本地 `cancel` 未置位（已 true 直接 `Err(AppError::Cancelled)`）。
-3. 若 `is_local_elevated`（生产 `helper_mgr.is_elevated()`）→ 本地 `build_local_snapshot(path, task_id, &on_progress)`（保留原 `build_vss_snapshot` 内的进度 emit `"snapshot"` / `"创建卷影快照（绕过被占用文件）"` 与 `vss::create_snapshot` 调用），包成 `Some(VssLease::Local(g))` 返回。
+3. 若 `helper_mgr.is_elevated()` 为 true → 本地建快照（emit `on_progress(ProgressEvent::new(task_id, "snapshot", 0, "创建卷影快照（绕过被占用文件）"))`，调 `crate::win32::volume_root(target_path)` 与 `crate::vss::create_snapshot(&vol_root)`，错误包成 `AppError` 返回），包成 `Some(VssLease::Local(g))` 返回。
 4. 主进程未提权：
    - 发 `on_progress(ProgressEvent::new(task_id, "snapshot", 0, "正在准备管理员卷影快照…"))`。
    - 获取远端快照 `try_acquire_helper_snapshot`：
@@ -251,34 +270,41 @@ impl VssLease {
 `start_migrate`（`src-tauri/src/commands.rs`）：
 
 - 删除函数开头的 `ensure_vss_privilege(enable_vss)?;`，其余预检（`migration_conflict`、`managed_root_conflict`、`cancel_token` 槽位锁占用）原样保留，因此 `enable_vss=true` 在未提权时不再被 Conflict 拒绝。
-- `spawn_blocking` 闭包内改为：
+- `spawn_blocking` 闭包内改为（在闭包前准备 `let helper_mgr_for_vss = state.helper_manager.clone();`，闭包参数原有 `plan`、`task_cancel`、`store`、`journal`、`history` 已在 `move` 闭包内）：
 
 ```rust
 let app_for_degrade = app2.clone();
-let task_id_for_degrade = plan.task_id.clone();
 let on_progress_cb = move |e: ProgressEvent| { let _ = app2.emit("dayu://progress", e); };
 let on_degrade = move || {
     let _ = app_for_degrade.emit("dayu://vss-degraded", VssDegradedEvent {
         reason: "未获得快照管理员授权，本次已改用普通模式迁移（未使用 VSS）".to_string(),
     });
 };
-// task_id_for_degrade 若不需要则不额外 clone，直接用 plan.task_id 在闭包前 clone 好
-let lease = acquire_vss_lease(
-    &state.helper_manager, // 需先在闭包外 clone Arc 进 move 闭包
-    enable_vss,
-    &src_for_vss,
-    &task_id_for_vss,
-    &task_cancel,
-    &on_progress_cb,
-    &on_degrade,
-)?;
-let snapshot_device = lease.as_ref().map(|l| l.device_path());
-migrator::migrate_with_snapshot(
-    &RealFileOps, &store, &journal, &history, &plan,
-    &on_progress_cb, &task_cancel, snapshot_device,
-)
-// lease 在本闭包内于 migrate_with_snapshot 返回后、结果处理前自动 drop（释放快照）
+let migration_res = {
+    // lease 绑定在内层块作用域内，块结束时先于下面的 patch_current_scan 释放快照
+    let lease = match crate::vss_lease::acquire_vss_lease(
+        &helper_mgr_for_vss,
+        plan.enable_vss,
+        &plan.src,
+        &plan.task_id,
+        &task_cancel,
+        &on_progress_cb,
+        &on_degrade,
+    ) {
+        Ok(l) => l,
+        Err(e) => return Err((e, OperationOutcome::unchanged("vss_failed"))),
+    };
+    let snapshot_device = lease.as_ref().map(|l| l.device_path());
+    migrator::migrate_with_snapshot(
+        &RealFileOps, &store, &journal, &history, &plan,
+        &on_progress_cb, &task_cancel, snapshot_device,
+    )
+};
+migration_res
+// 内层块结束 → lease 在此已 drop（远端 ReleaseSnapshot 完成或宽限结束）→ 外层照常执行 patch_current_scan / emit dayu://scan-patched
 ```
+
+  - `start_migrate` 的错误处理中，若 `acquire_vss_lease` 因 UAC 期间本地取消返回 `AppError::Cancelled`，包装成 `(AppError::Cancelled, OperationOutcome::unchanged("vss_failed"))` 时：检查 `propagate_migrator_error` / `apply_outcome` 行为——`OperationOutcome::unchanged` 的 `source_changed = false`，不会触发整树失效；但 `start_migrate` 的 `Err(err)` 分支调 `propagate_migrator_error` 会返回 `AppError::Cancelled`，前端 `migrate.ts` 显示 `"用户取消"`（前端 `start_migrate` 的 catch 把字符串放进 `result.value = { ok: false, message }`，`"用户取消"` 是友好的提示，与现有取消行为一致——现有迁移在 `cancel` 时也是走 `migrator` 返回 `AppError::Cancelled`）。
 
   - 具体代码组织：让 `lease` 用 `{ let lease = ...; migrator::migrate_with_snapshot(...) }` 块级作用域包裹，确保**退出内层块时先释放快照（远端释放最多 5s），再执行外层的 `patch_current_scan` / emit `dayu://scan-patched`**，避免释放快照的等待与扫描树补丁互相影响。
 - `start_restore` 同理（`path` 用 `&mig.target`），同样删除 `ensure_vss_privilege`。当前 `LinksView` 的 `links.ts` 固定传 `startRestore(id, false)`，不受影响但后端能力一致。
