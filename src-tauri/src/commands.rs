@@ -5,13 +5,16 @@ use crate::migrator::{self, MigratePlan};
 use crate::models::*;
 use crate::safety::{managed_root_conflict, migration_conflict, precheck, Win32Probe};
 use crate::scanner::{self, ScanDriveError, TreeStore};
-use crate::vss::SnapshotGuard;
 use crate::win32::{ElevationOutcome, VolumeError};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, State};
 use tauri_plugin_window_state::{AppHandleExt, StateFlags};
+
+/// VSS 降级提示文案：UAC 被取消或本次运行已拒绝授权时随 `dayu://vss-degraded` 发送。
+const VSS_DEGRADED_REASON: &str =
+    "未获得快照管理员授权，本次已改用普通模式迁移（未使用 VSS）";
 
 /// 在单个 write lock 内原子失效当前扫描树。
 ///
@@ -132,51 +135,10 @@ where
     }
 }
 
-/// VSS 需要管理员权限（CoCreateInstance(VSSCoordinator) 在非提升进程会失败）。
-/// 启用 VSS 但当前进程未提权时返回 Conflict，引导用户以管理员身份重启。
-fn ensure_vss_privilege(enable_vss: bool) -> AppResult<()> {
-    if enable_vss && !crate::win32::is_elevated_current() {
-        return Err(AppError::Conflict(
-            "VSS 需要管理员权限，请以管理员身份重新启动".into(),
-        ));
-    }
-    Ok(())
-}
-
 /// 构造迁移/还原进度事件转发闭包：把 ProgressEvent emit 到 `dayu://progress`。
 fn progress_emitter(app: AppHandle) -> impl Fn(ProgressEvent) {
     move |e| {
         let _ = app.emit("dayu://progress", e);
-    }
-}
-
-/// 构造 VSS 快照（如启用）：卷根解析 -> 进度上报 -> 创建快照，失败统一归一为
-/// `vss_failed`（source_changed=false）。快照须在调用线程构造与释放（COM 线程
-/// 亲和性），故由调用方在 `spawn_blocking` 内调用，guard 随调用方闭包返回而 drop。
-fn build_vss_snapshot(
-    enable_vss: bool,
-    path: &Path,
-    task_id: &str,
-    on_progress: &dyn Fn(ProgressEvent),
-) -> Result<Option<SnapshotGuard>, (AppError, OperationOutcome)> {
-    if !enable_vss {
-        return Ok(None);
-    }
-    let vol_root = match crate::win32::volume_root(path) {
-        Ok(v) => v,
-        Err(e) => return Err((e, OperationOutcome::unchanged("vss_failed"))),
-    };
-    on_progress(ProgressEvent::new(
-        task_id,
-        "snapshot",
-        0,
-        "创建卷影快照（绕过被占用文件）",
-    ));
-    // 失败策略（v1）：报错+引导，不静默降级。
-    // AccessDenied -> Conflict 提示提权；其它 -> AppError::Vss，由用户决定重试或关 VSS。
-    match crate::vss::create_snapshot(&vol_root) {
-        Ok(g) => Ok(Some(g)),
-        Err(e) => Err((e, OperationOutcome::unchanged("vss_failed"))),
     }
 }
 
@@ -588,8 +550,6 @@ pub async fn start_migrate(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> AppResult<Migration> {
-    // 在加锁之前预检，避免占用 cancel_token 后又因权限报错返回。
-    ensure_vss_privilege(enable_vss)?;
     let cfg = state.store.load_config()?;
     let src_path = PathBuf::from(&src);
     let existing = state.store.load_migrations()?;
@@ -645,25 +605,49 @@ pub async fn start_migrate(
     let store = state.store.clone();
     let journal = state.journal.clone();
     let history = state.history.clone();
+    let helper_mgr_for_vss = state.helper_manager.clone();
     let task_result = tauri::async_runtime::spawn_blocking(move || {
+        let app_for_progress = app2.clone();
         let on_progress = move |e: ProgressEvent| {
-            let _ = app2.emit("dayu://progress", e);
+            let _ = app_for_progress.emit("dayu://progress", e);
         };
-        // VSS 快照必须在本工作线程内构造与释放（COM 线程亲和性），
-        // 与 migrate_with_snapshot 在同一线程完成、同线程 drop。
-        let snapshot =
-            build_vss_snapshot(plan.enable_vss, &plan.src, &plan.task_id, &on_progress)?;
-        let snapshot_device = snapshot.as_ref().map(|g| g.device_path());
-        migrator::migrate_with_snapshot(
-            &RealFileOps,
-            &store,
-            &journal,
-            &history,
-            &plan,
-            &on_progress,
-            &task_cancel,
-            snapshot_device,
-        )
+        let app_for_degrade = app2;
+        let on_degrade = move || {
+            let _ = app_for_degrade.emit(
+                "dayu://vss-degraded",
+                VssDegradedEvent {
+                    reason: VSS_DEGRADED_REASON.to_string(),
+                },
+            );
+        };
+        // lease 绑定在内层块作用域内：块结束时先释放快照（远端 ReleaseSnapshot 最多等 5s），
+        // 再执行外层的 patch_current_scan / emit dayu://scan-patched。
+        let migration_res = {
+            let lease = match crate::vss_lease::acquire_vss_lease(
+                &helper_mgr_for_vss,
+                plan.enable_vss,
+                &plan.src,
+                &plan.task_id,
+                &task_cancel,
+                &on_progress,
+                &on_degrade,
+            ) {
+                Ok(l) => l,
+                Err(e) => return Err((e, OperationOutcome::unchanged("vss_failed"))),
+            };
+            let snapshot_device = lease.as_ref().map(|l| l.device_path());
+            migrator::migrate_with_snapshot(
+                &RealFileOps,
+                &store,
+                &journal,
+                &history,
+                &plan,
+                &on_progress,
+                &task_cancel,
+                snapshot_device,
+            )
+        };
+        migration_res
     })
     .await
     .map_err(|e| {
@@ -750,7 +734,6 @@ pub async fn start_restore(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> AppResult<bool> {
-    ensure_vss_privilege(enable_vss)?;
     let migs = state.store.load_migrations()?;
     let mig = migs
         .into_iter()
@@ -790,26 +773,46 @@ pub async fn start_restore(
     let store = state.store.clone();
     let journal = state.journal.clone();
     let history = state.history.clone();
+    let helper_mgr_for_vss = state.helper_manager.clone();
     let task_result = tauri::async_runtime::spawn_blocking(move || {
-        let on_progress = progress_emitter(app2);
-        // 还原的读源是 target 卷：对 target 所在卷建快照。COM 线程亲和，线程内构造与释放。
-        let snapshot = build_vss_snapshot(
-            enable_vss,
-            std::path::Path::new(&mig.target),
-            &format!("restore-{}", mig.id),
-            &on_progress,
-        )?;
-        let snapshot_device = snapshot.as_ref().map(|g| g.device_path());
-        migrator::restore_with_snapshot(
-            &RealFileOps,
-            &store,
-            &journal,
-            &history,
-            &mig,
-            &on_progress,
-            &task_cancel,
-            snapshot_device,
-        )
+        let on_progress = progress_emitter(app2.clone());
+        let app_for_degrade = app2;
+        let on_degrade = move || {
+            let _ = app_for_degrade.emit(
+                "dayu://vss-degraded",
+                VssDegradedEvent {
+                    reason: VSS_DEGRADED_REASON.to_string(),
+                },
+            );
+        };
+        let restore_task_id = format!("restore-{}", mig.id);
+        // lease 绑定在内层块作用域内：块结束时先释放快照，再执行外层的 invalidate_scan_tree。
+        let restore_res = {
+            let lease = match crate::vss_lease::acquire_vss_lease(
+                &helper_mgr_for_vss,
+                enable_vss,
+                std::path::Path::new(&mig.target),
+                &restore_task_id,
+                &task_cancel,
+                &on_progress,
+                &on_degrade,
+            ) {
+                Ok(l) => l,
+                Err(e) => return Err((e, OperationOutcome::unchanged("vss_failed"))),
+            };
+            let snapshot_device = lease.as_ref().map(|l| l.device_path());
+            migrator::restore_with_snapshot(
+                &RealFileOps,
+                &store,
+                &journal,
+                &history,
+                &mig,
+                &on_progress,
+                &task_cancel,
+                snapshot_device,
+            )
+        };
+        restore_res
     })
     .await
     .map_err(|e| {
