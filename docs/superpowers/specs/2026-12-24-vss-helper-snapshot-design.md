@@ -150,13 +150,14 @@ pub trait SnapshotResource: Send {
    - 调 `vss_provider.create(&volume_root)`；
    - 失败：通过 `send_to_host` 写 `SnapshotFailed { session_id, message }`，向 `done_tx` 发送完成信号，线程退出；
    - 成功：拿到 `resource`（`SnapshotGuard` 在栈上持有，所在单元就是本线程 MTA），通过 `send_to_host` 写 `SnapshotReady { session_id, device_path }`；
-   - 阻塞在 `cmd_rx.recv_timeout(snapshot_max_hold)`（生产 `snapshot_max_hold = 10 分钟`）：
+   - 阻塞等待 `cmd_rx.recv_timeout(snapshot_max_hold)`（生产 `snapshot_max_hold = 10 分钟`；收到 `KeepAlive` 续期消息时重置 `deadline = Instant::now() + snapshot_max_hold` 继续等待）：
      - 收到 `VssCmd::Release` 或 channel `Disconnected`（如 helper 主循环 drop 了 sender）：直接 `drop(resource)`（**在本专用线程内**执行 `SnapshotGuard::drop` → `BackupComplete` + `DeleteSnapshots` + `Release` + `CoUninitialize`），写 `SnapshotReleased { session_id }`（尽力而为，忽略写失败），向 `done_tx` 发完成信号，线程退出；
      - `recv_timeout` 超时：同样 `drop(resource)` + 写 `SnapshotReleased { session_id }` + 通知 `done_tx` 退出（防主进程忘记释放的兜底）。
 4. helper 主循环维护 `snapshot_sessions: HashMap<u64, HelperVssEntry>`（存 `cmd_tx: Sender<VssCmd>`、`finished_rx: Receiver<()>`、`handle: Option<JoinHandle<()>>`）：
    - 每 200ms 循环开头检查 `finished_rx`：已完成的取出并 `handle.join()` 回收线程句柄、从 map 移除。
    - 收到 `ReleaseSnapshot { session_id }`：从 map 查出条目，往 `cmd_tx` 发 `VssCmd::Release`（不阻塞等 COM 删除，线程释放后会写 `SnapshotReleased`）。条目保留到下一轮 `finished_rx` 回收（防 `session_id` 被立即重用时旧线程未退出）；若同 `session_id` 未回收前再次收到 `CreateSnapshot`，按上面冲突规则回 `SnapshotFailed`。
-   - 退出分支（`Shutdown`、TCP EOF、读写错误、`IdleTimeout`、握手后任意 return）统一先调 `release_all_snapshots(&mut snapshot_sessions)`：向所有存活 `cmd_tx` 发 `Release`，对每个条目最多等 `2s` 收 `finished_rx` 后 `join`（未在 2s 内结束的放弃 join 直接 detach，进程随即退出，由 Windows VSS 服务对非持久快照的进程退出自动清理兜底）。
+   - 心跳续期（防长迁移中途误杀快照）：主进程心跳线程在 `in_flight == 0`（持有远端快照期间成立）时每 15s 发 `Ping`；helper 主循环收到 `HostToHelper::Ping` 回 `Pong` 的同时向所有活跃 `snapshot_sessions` 的 `cmd_tx` 发 `VssCmd::KeepAlive`。因此 10 分钟 `max_hold` 只对**主进程真正失联/假死**生效；长迁移（>10 分钟）期间心跳持续续期，快照不会被中途删除。
+- 退出分支（`Shutdown`、TCP EOF、读写错误、`IdleTimeout`、握手后任意 return）统一先调 `release_all_snapshots(&mut snapshot_sessions)`：向所有存活 `cmd_tx` 发 `Release`，对每个条目最多等 `2s` 收 `finished_rx` 后 `join`（未在 2s 内结束的放弃 join 直接 detach，进程随即退出，由 Windows VSS 服务对非持久快照的进程退出自动清理兜底）。
    - **空闲超时判断修正为**：`current_task.is_none() && snapshot_sessions.is_empty() && last_host_msg_at.elapsed() > idle_timeout`（有未释放快照时不触发空闲自杀，双保险）。
 
 ### 4.5 主进程侧 `HelperConnection` 快照请求方法
@@ -184,7 +185,10 @@ pub trait SnapshotResource: Send {
 
 - `pub fn release_snapshot_remote(&self, session_id: u64, grace: Duration)`：
   - 若 `!self.is_closed()`，**先**在 `pending_snapshots` 插入 `session_id -> tx`（覆盖防御性清除旧项），**再**写 `HostToHelper::ReleaseSnapshot { session_id }`（保证 `SnapshotReleased` 即使再快到达也不会在注册前漏掉）；
-  - 最多等 `grace` 收 `SnapshotReleased`，超时忽略（仅 `log::debug`），最后清理 `pending_snapshots` 中的该项。幂等，重复调用安全。
+  - 最多等 `grace` 收 `SnapshotReleased`，超时忽略（仅 `log::debug`），最后清理 `pending_snapshots` 与 `active_snapshots` 中的该项。幂等，重复调用安全。
+- **活跃快照租约与延迟断开保护（防并发扫描断开共享连接误杀迁移快照）**：
+  - `HelperConnection` 维护 `active_snapshots: Mutex<HashSet<u64>>`（`SnapshotReady` 成功返回前插入，`release_snapshot_remote` 结束时移除）与 `pending_disconnect: AtomicBool`。
+  - `disconnect()`（含扫描失败/取消超时触发的 `invalidate_connection`）在 `active_snapshots` 非空时**不立即关闭 TCP**（helper 读到 EOF 会 `release_all_snapshots` 删掉迁移正在用的快照），只置 `pending_disconnect = true`；`release_snapshot_remote` 移除最后一个租约后检查 `close_if_deferred()` 真正关闭 TCP。`shutdown()` 在存在活跃快照时不发送 `Shutdown` 帧，直接走上述 `disconnect()` 延迟关闭逻辑。
 
 `HelperCallError` 旁新增：
 
