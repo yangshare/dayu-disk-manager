@@ -5,7 +5,9 @@ use dayu_disk_manager_lib::helper::{
     complete_host_handshake, read_frame, write_frame, HelperScanOutcome, HelperToHost, HostToHelper,
 };
 use dayu_disk_manager_lib::models::ScanSource;
+use dayu_disk_manager_lib::vss::shadow_path;
 use std::net::{TcpListener, TcpStream};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -229,4 +231,94 @@ fn real_mft_scan_over_socket_returns_tree_or_elevation_error_and_cleans_up() {
     write_frame(&mut stream, &HostToHelper::Shutdown).unwrap();
     drop(stream);
     let _ = child.wait();
+}
+
+fn wait_until(timeout: Duration, mut cond: impl FnMut() -> bool) {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if cond() {
+            return;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert!(cond(), "等待条件超时 ({timeout:?})");
+}
+
+#[test]
+fn real_helper_creates_and_releases_vss_snapshot() {
+    if !dayu_disk_manager_lib::win32::is_elevated_current() {
+        eprintln!("[skip] 非管理员环境跳过真实 VSS helper 集成测试");
+        return;
+    }
+    let cwd = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let token = uuid::Uuid::new_v4().to_string();
+    let pid = std::process::id();
+
+    let mut child = spawn_helper(port, &token, pid, cwd.path());
+    let mut stream = accept_with_timeout(&listener, Duration::from_secs(10));
+    drop(listener);
+    complete_host_handshake(&mut stream, &token, Duration::from_secs(5)).unwrap();
+
+    // 1) 创建快照：主测试进程（普通权限）可直接读取快照中的系统目录。
+    write_frame(
+        &mut stream,
+        &HostToHelper::CreateSnapshot {
+            session_id: 7,
+            volume_root: r"C:\".to_string(),
+        },
+    )
+    .unwrap();
+    let device = match read_host_msg(&mut stream, Duration::from_secs(60)) {
+        HelperToHost::SnapshotReady {
+            session_id: 7,
+            device_path,
+        } => device_path,
+        other => panic!("期望 SnapshotReady，实际 {other:?}"),
+    };
+    assert!(
+        device.contains("HarddiskVolumeShadowCopy"),
+        "设备路径异常: {device}"
+    );
+    let mapped = shadow_path(&device, Path::new(r"C:\Windows"));
+    let entries = std::fs::read_dir(&mapped).expect("应能通过快照读取 C:\\Windows");
+    assert!(entries.count() > 0, "快照中的 C:\\Windows 不应为空");
+
+    // 显式释放：收到 SnapshotReleased 后快照路径不可再访问。
+    write_frame(
+        &mut stream,
+        &HostToHelper::ReleaseSnapshot { session_id: 7 },
+    )
+    .unwrap();
+    match read_host_msg(&mut stream, Duration::from_secs(30)) {
+        HelperToHost::SnapshotReleased { session_id: 7 } => {}
+        other => panic!("期望 SnapshotReleased，实际 {other:?}"),
+    }
+    wait_until(Duration::from_secs(10), || !mapped.exists());
+
+    // 2) 强杀 helper 进程：Windows VSS 服务自动回收非持久快照。
+    write_frame(
+        &mut stream,
+        &HostToHelper::CreateSnapshot {
+            session_id: 8,
+            volume_root: r"C:\".to_string(),
+        },
+    )
+    .unwrap();
+    let device2 = match read_host_msg(&mut stream, Duration::from_secs(60)) {
+        HelperToHost::SnapshotReady {
+            session_id: 8,
+            device_path,
+        } => device_path,
+        other => panic!("期望 SnapshotReady，实际 {other:?}"),
+    };
+    let mapped2 = shadow_path(&device2, Path::new(r"C:\Windows"));
+    assert!(mapped2.exists(), "第二个快照应可访问");
+    child.kill().expect("强杀 helper 进程失败");
+    let _ = child.wait();
+    // 实测 Windows 11 VSS：helper 被强杀后快照先进入 "Auto recovered" 状态，
+    // VSS 服务约 5~6 分钟后才异步完成自动回收（非持久快照的崩溃恢复宽限期），
+    // 因此这里放宽等待上限（断言仍为最终必须被回收）。
+    wait_until(Duration::from_secs(480), || !mapped2.exists());
 }
