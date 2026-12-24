@@ -30,6 +30,13 @@ pub enum HostToHelper {
     },
     Ping,
     Shutdown,
+    CreateSnapshot {
+        session_id: u64,
+        volume_root: String,
+    },
+    ReleaseSnapshot {
+        session_id: u64,
+    },
 }
 
 /// helper -> 主进程消息。
@@ -47,6 +54,17 @@ pub enum HelperToHost {
         outcome: HelperScanOutcome,
     },
     Pong,
+    SnapshotReady {
+        session_id: u64,
+        device_path: String,
+    },
+    SnapshotFailed {
+        session_id: u64,
+        message: String,
+    },
+    SnapshotReleased {
+        session_id: u64,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -152,6 +170,33 @@ use std::time::{Duration, Instant};
 
 const LOOP_POLL_TIMEOUT: Duration = Duration::from_millis(200);
 
+/// 同一 helper 连接最多同时持有的活跃快照数。
+const MAX_VSS_SESSIONS: usize = 4;
+
+/// 单次快照创建后自动回收上限（防主进程忘记释放）。
+const DEFAULT_SNAPSHOT_MAX_HOLD: Duration = Duration::from_secs(600);
+
+/// 严格校验并规范化本地盘根：仅接受 `X:\` / `X:/`，返回 `X:\`（大写盘符）。
+/// 拒绝 UNC、子目录、相对路径、`\\?\` 前缀等一切非盘根路径。
+pub fn normalize_local_volume_root(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    if bytes.len() != 3 {
+        return None;
+    }
+    if !bytes[0].is_ascii_alphabetic()
+        || bytes[1] != b':'
+        || (bytes[2] != b'\\' && bytes[2] != b'/')
+    {
+        return None;
+    }
+    Some(format!("{}:\\", (bytes[0] as char).to_ascii_uppercase()))
+}
+
+/// `volume_root` 是否为严格格式的本地盘根（如 `C:\`、`d:/`）。
+pub fn is_valid_local_volume_root(input: &str) -> bool {
+    normalize_local_volume_root(input).is_some()
+}
+
 /// helper 扫描执行边界：生产用 `RealHelperScanner`，测试注入 mock。
 pub trait HelperScanner: Send + Sync {
     fn run_mft(
@@ -209,6 +254,36 @@ impl HelperScanner for RealHelperScanner {
     }
 }
 
+/// helper 端快照资源：在创建它的专用线程上 drop 时释放。
+pub trait SnapshotResource {
+    fn device_path(&self) -> &str;
+}
+
+/// helper 端快照创建后端：生产用真实 VSS，单测注入 mock。
+pub trait VssSnapshotProvider: Send + Sync {
+    fn create(&self, volume_root: &str) -> Result<Box<dyn SnapshotResource>, String>;
+}
+
+struct RealSnapshotResource(crate::vss::SnapshotGuard);
+
+impl SnapshotResource for RealSnapshotResource {
+    fn device_path(&self) -> &str {
+        self.0.device_path()
+    }
+}
+
+/// 生产实现：把 `vss::create_snapshot` 返回的 `SnapshotGuard` 包成快照资源。
+pub struct RealVssProvider;
+
+impl VssSnapshotProvider for RealVssProvider {
+    fn create(&self, volume_root: &str) -> Result<Box<dyn SnapshotResource>, String> {
+        match crate::vss::create_snapshot(volume_root) {
+            Ok(guard) => Ok(Box::new(RealSnapshotResource(guard))),
+            Err(err) => Err(err.to_string()),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HelperLoopExit {
     Shutdown,
@@ -223,6 +298,23 @@ struct RunningScan {
     cancel: Arc<AtomicBool>,
     handle: Option<thread::JoinHandle<()>>,
     finished_rx: std::sync::mpsc::Receiver<()>,
+}
+
+enum VssCmd {
+    Release,
+}
+
+struct HelperVssEntry {
+    cmd_tx: mpsc::Sender<VssCmd>,
+    finished_rx: mpsc::Receiver<()>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+struct HostMessageContext<'a> {
+    scanner: &'a Arc<dyn HelperScanner>,
+    writer: &'a Arc<Mutex<TcpStream>>,
+    vss_provider: &'a Arc<dyn VssSnapshotProvider>,
+    snapshot_max_hold: Duration,
 }
 
 fn lock_writer(writer: &Arc<Mutex<TcpStream>>) -> std::sync::MutexGuard<'_, TcpStream> {
@@ -247,6 +339,48 @@ fn cancel_and_join_running(task: &mut Option<RunningScan>, grace: Duration) {
                 "[mft-helper] 扫描任务未在 {:?} 内响应取消，直接分离线程退出",
                 grace
             );
+        }
+    }
+}
+
+/// 回收已完成的快照线程句柄，从会话表移除（释放 session_id 供复用）。
+fn reap_finished_snapshots(snapshot_sessions: &mut HashMap<u64, HelperVssEntry>) {
+    let finished: Vec<u64> = snapshot_sessions
+        .iter_mut()
+        .filter_map(|(session_id, entry)| match entry.finished_rx.try_recv() {
+            Ok(()) | Err(mpsc::TryRecvError::Disconnected) => Some(*session_id),
+            Err(mpsc::TryRecvError::Empty) => None,
+        })
+        .collect();
+    for session_id in finished {
+        if let Some(mut entry) = snapshot_sessions.remove(&session_id) {
+            if let Some(handle) = entry.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
+/// 退出前释放全部存活快照：通知各专用线程 Release，每个条目最多等剩余 2 秒。
+/// 未在时限内结束的放弃 join 直接 detach，进程随即退出，由 VSS 服务兜底清理。
+fn release_all_snapshots(snapshot_sessions: &mut HashMap<u64, HelperVssEntry>) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    for entry in snapshot_sessions.values() {
+        let _ = entry.cmd_tx.send(VssCmd::Release);
+    }
+    for (session_id, mut entry) in snapshot_sessions.drain() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match entry.finished_rx.recv_timeout(remaining) {
+            Ok(()) | Err(RecvTimeoutError::Disconnected) => {
+                if let Some(handle) = entry.handle.take() {
+                    let _ = handle.join();
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                log::warn!(
+                    "[mft-helper] 快照会话 {session_id} 未在 2 秒内释放完成，放弃等待随进程退出"
+                );
+            }
         }
     }
 }
@@ -286,13 +420,37 @@ pub fn run_helper_loop(
     )
 }
 
+/// 保持原有签名不变：现有 loop/connection/manager/commands 测试无需改动。
 pub fn run_helper_loop_with_token(
+    stream: TcpStream,
+    token: String,
+    scanner: Arc<dyn HelperScanner>,
+    parent_pid: u32,
+    idle_timeout: Duration,
+    handshake_timeout: Duration,
+) -> HelperLoopExit {
+    run_helper_loop_inner(
+        stream,
+        token,
+        scanner,
+        parent_pid,
+        idle_timeout,
+        handshake_timeout,
+        Arc::new(RealVssProvider),
+        DEFAULT_SNAPSHOT_MAX_HOLD,
+    )
+}
+
+/// 可注入 VSS provider 与快照保持时限的 helper 主循环。
+pub fn run_helper_loop_inner(
     stream: TcpStream,
     token: String,
     scanner: Arc<dyn HelperScanner>,
     _parent_pid: u32,
     idle_timeout: Duration,
     handshake_timeout: Duration,
+    vss_provider: Arc<dyn VssSnapshotProvider>,
+    snapshot_max_hold: Duration,
 ) -> HelperLoopExit {
     let mut reader = match stream.try_clone() {
         Ok(s) => s,
@@ -352,6 +510,7 @@ pub fn run_helper_loop_with_token(
 
     let mut last_host_msg_at = Instant::now();
     let mut current_task: Option<RunningScan> = None;
+    let mut snapshot_sessions: HashMap<u64, HelperVssEntry> = HashMap::new();
 
     loop {
         if let Some(task) = current_task.as_mut() {
@@ -367,9 +526,15 @@ pub fn run_helper_loop_with_token(
             }
         }
 
-        if current_task.is_none() && last_host_msg_at.elapsed() > idle_timeout {
+        reap_finished_snapshots(&mut snapshot_sessions);
+
+        if current_task.is_none()
+            && snapshot_sessions.is_empty()
+            && last_host_msg_at.elapsed() > idle_timeout
+        {
             log::info!("[mft-helper] 空闲超过 {:?}，自动退出", idle_timeout);
             cancel_and_join_running(&mut current_task, Duration::from_millis(500));
+            release_all_snapshots(&mut snapshot_sessions);
             return HelperLoopExit::IdleTimeout;
         }
 
@@ -377,10 +542,17 @@ pub fn run_helper_loop_with_token(
             match drain_one_host_frame(&mut input_buf) {
                 Ok(Some(msg)) => {
                     last_host_msg_at = Instant::now();
-                    match handle_host_message(msg, &scanner, &writer, &mut current_task) {
+                    let ctx = HostMessageContext {
+                        scanner: &scanner,
+                        writer: &writer,
+                        vss_provider: &vss_provider,
+                        snapshot_max_hold,
+                    };
+                    match handle_host_message(msg, &ctx, &mut current_task, &mut snapshot_sessions) {
                         LoopControl::Continue => {}
                         LoopControl::Break(exit) => {
                             cancel_and_join_running(&mut current_task, Duration::from_millis(500));
+                            release_all_snapshots(&mut snapshot_sessions);
                             return exit;
                         }
                     }
@@ -389,6 +561,7 @@ pub fn run_helper_loop_with_token(
                 Err(e) => {
                     log::warn!("[mft-helper] 帧解析错误: {e}");
                     cancel_and_join_running(&mut current_task, Duration::from_millis(500));
+                    release_all_snapshots(&mut snapshot_sessions);
                     return HelperLoopExit::IoError;
                 }
             }
@@ -397,6 +570,7 @@ pub fn run_helper_loop_with_token(
         match reader.read(&mut temp_buf) {
             Ok(0) => {
                 cancel_and_join_running(&mut current_task, Duration::from_millis(500));
+                release_all_snapshots(&mut snapshot_sessions);
                 return HelperLoopExit::Eof;
             }
             Ok(n) => {
@@ -410,6 +584,7 @@ pub fn run_helper_loop_with_token(
             Err(e) => {
                 log::info!("[mft-helper] 连接异常断开: {e}");
                 cancel_and_join_running(&mut current_task, Duration::from_millis(500));
+                release_all_snapshots(&mut snapshot_sessions);
                 return HelperLoopExit::IoError;
             }
         }
@@ -423,10 +598,12 @@ enum LoopControl {
 
 fn handle_host_message(
     msg: HostToHelper,
-    scanner: &Arc<dyn HelperScanner>,
-    writer: &Arc<Mutex<TcpStream>>,
+    ctx: &HostMessageContext<'_>,
     current_task: &mut Option<RunningScan>,
+    snapshot_sessions: &mut HashMap<u64, HelperVssEntry>,
 ) -> LoopControl {
+    let scanner = ctx.scanner;
+    let writer = ctx.writer;
     match msg {
         HostToHelper::Ping => {
             let _ = send_to_host(writer, &HelperToHost::Pong);
@@ -439,6 +616,19 @@ fn handle_host_message(
                 if task.request_id == request_id {
                     task.cancel.store(true, Ordering::Relaxed);
                 }
+            }
+            LoopControl::Continue
+        }
+        HostToHelper::CreateSnapshot {
+            session_id,
+            volume_root,
+        } => {
+            handle_create_snapshot(session_id, volume_root, ctx, snapshot_sessions);
+            LoopControl::Continue
+        }
+        HostToHelper::ReleaseSnapshot { session_id } => {
+            if let Some(entry) = snapshot_sessions.get(&session_id) {
+                let _ = entry.cmd_tx.send(VssCmd::Release);
             }
             LoopControl::Continue
         }
@@ -542,6 +732,115 @@ fn handle_host_message(
                     LoopControl::Continue
                 }
             }
+        }
+    }
+}
+
+fn handle_create_snapshot(
+    session_id: u64,
+    volume_root: String,
+    ctx: &HostMessageContext<'_>,
+    snapshot_sessions: &mut HashMap<u64, HelperVssEntry>,
+) {
+    let writer = ctx.writer;
+    if snapshot_sessions.contains_key(&session_id) {
+        let _ = send_to_host(
+            writer,
+            &HelperToHost::SnapshotFailed {
+                session_id,
+                message: "快照会话 ID 冲突".to_string(),
+            },
+        );
+        return;
+    }
+    if snapshot_sessions.len() >= MAX_VSS_SESSIONS {
+        let _ = send_to_host(
+            writer,
+            &HelperToHost::SnapshotFailed {
+                session_id,
+                message: "并发快照会话已达上限".to_string(),
+            },
+        );
+        return;
+    }
+    let Some(normalized_root) = normalize_local_volume_root(&volume_root) else {
+        let _ = send_to_host(
+            writer,
+            &HelperToHost::SnapshotFailed {
+                session_id,
+                message: "非法卷根路径".to_string(),
+            },
+        );
+        return;
+    };
+
+    let (cmd_tx, cmd_rx) = mpsc::channel::<VssCmd>();
+    let (done_tx, done_rx) = mpsc::channel::<()>();
+    let writer_for_worker = Arc::clone(writer);
+    let provider = Arc::clone(ctx.vss_provider);
+    let max_hold = ctx.snapshot_max_hold;
+
+    let spawn_res = thread::Builder::new()
+        .name(format!("vss-snapshot-{session_id}"))
+        .spawn(move || {
+            let resource = match provider.create(&normalized_root) {
+                Ok(resource) => resource,
+                Err(message) => {
+                    let _ = send_to_host(
+                        &writer_for_worker,
+                        &HelperToHost::SnapshotFailed { session_id, message },
+                    );
+                    let _ = done_tx.send(());
+                    return;
+                }
+            };
+            let device_path = resource.device_path().to_string();
+            if send_to_host(
+                &writer_for_worker,
+                &HelperToHost::SnapshotReady {
+                    session_id,
+                    device_path,
+                },
+            )
+            .is_err()
+            {
+                drop(resource);
+                let _ = done_tx.send(());
+                return;
+            }
+            match cmd_rx.recv_timeout(max_hold) {
+                Ok(VssCmd::Release) | Err(RecvTimeoutError::Disconnected) => {}
+                Err(RecvTimeoutError::Timeout) => {
+                    log::info!("[mft-helper] 快照会话 {session_id} 超过保持时限，自动释放");
+                }
+            }
+            drop(resource);
+            let _ = send_to_host(
+                &writer_for_worker,
+                &HelperToHost::SnapshotReleased { session_id },
+            );
+            let _ = done_tx.send(());
+        });
+
+    match spawn_res {
+        Ok(handle) => {
+            snapshot_sessions.insert(
+                session_id,
+                HelperVssEntry {
+                    cmd_tx,
+                    finished_rx: done_rx,
+                    handle: Some(handle),
+                },
+            );
+        }
+        Err(e) => {
+            let _ = send_to_host(
+                writer,
+                &HelperToHost::SnapshotFailed {
+                    session_id,
+                    message: format!("启动快照线程失败: {e}"),
+                },
+            );
         }
     }
 }
@@ -674,13 +973,15 @@ pub fn run_from_args() -> i32 {
     spawn_parent_watchdog(parsed.parent_pid);
 
     let scanner: Arc<dyn HelperScanner> = Arc::new(RealHelperScanner::new());
-    let exit = run_helper_loop_with_token(
+    let exit = run_helper_loop_inner(
         stream,
         parsed.token,
         scanner,
         parsed.parent_pid,
         Duration::from_secs(45),
         Duration::from_secs(15),
+        Arc::new(RealVssProvider),
+        DEFAULT_SNAPSHOT_MAX_HOLD,
     );
     match exit {
         HelperLoopExit::Shutdown | HelperLoopExit::Eof | HelperLoopExit::IdleTimeout => 0,
@@ -928,6 +1229,9 @@ impl HelperConnection {
                 }
             }
             HelperToHost::Pong | HelperToHost::Hello { .. } | HelperToHost::Ready => {}
+            HelperToHost::SnapshotReady { .. }
+            | HelperToHost::SnapshotFailed { .. }
+            | HelperToHost::SnapshotReleased { .. } => {}
         }
     }
 
@@ -1539,6 +1843,97 @@ pub(crate) mod test_support {
                 .expect("RecordingEngine 结果队列耗尽")
         }
     }
+
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// 可记录线程、延迟与释放次数的 mock VSS provider（helper 端会话测试用）。
+    pub struct MockVssProvider {
+        pub device_path: String,
+        pub fail_message: Option<String>,
+        pub create_delay: Duration,
+        pub drop_delay: Duration,
+        pub create_calls: AtomicUsize,
+        pub drops: Arc<AtomicUsize>,
+        pub create_threads: Mutex<Vec<std::thread::ThreadId>>,
+        pub drop_threads: Arc<Mutex<Vec<std::thread::ThreadId>>>,
+        pub create_roots: Mutex<Vec<String>>,
+    }
+
+    impl MockVssProvider {
+        pub fn ok(device_path: &str) -> Self {
+            Self {
+                device_path: device_path.to_string(),
+                fail_message: None,
+                create_delay: Duration::ZERO,
+                drop_delay: Duration::ZERO,
+                create_calls: AtomicUsize::new(0),
+                drops: Arc::new(AtomicUsize::new(0)),
+                create_threads: Mutex::new(Vec::new()),
+                drop_threads: Arc::new(Mutex::new(Vec::new())),
+                create_roots: Mutex::new(Vec::new()),
+            }
+        }
+
+        pub fn failing(message: &str) -> Self {
+            Self {
+                fail_message: Some(message.to_string()),
+                ..Self::ok("")
+            }
+        }
+
+        pub fn drop_count(&self) -> usize {
+            self.drops.load(Ordering::SeqCst)
+        }
+    }
+
+    pub struct MockVssResource {
+        device_path: String,
+        drop_delay: Duration,
+        drops: Arc<AtomicUsize>,
+        drop_threads: Arc<Mutex<Vec<std::thread::ThreadId>>>,
+    }
+
+    impl SnapshotResource for MockVssResource {
+        fn device_path(&self) -> &str {
+            &self.device_path
+        }
+    }
+
+    impl Drop for MockVssResource {
+        fn drop(&mut self) {
+            if !self.drop_delay.is_zero() {
+                std::thread::sleep(self.drop_delay);
+            }
+            self.drop_threads
+                .lock()
+                .unwrap()
+                .push(std::thread::current().id());
+            self.drops.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    impl VssSnapshotProvider for MockVssProvider {
+        fn create(&self, volume_root: &str) -> Result<Box<dyn SnapshotResource>, String> {
+            self.create_calls.fetch_add(1, Ordering::SeqCst);
+            self.create_roots.lock().unwrap().push(volume_root.to_string());
+            self.create_threads
+                .lock()
+                .unwrap()
+                .push(std::thread::current().id());
+            if !self.create_delay.is_zero() {
+                std::thread::sleep(self.create_delay);
+            }
+            if let Some(message) = &self.fail_message {
+                return Err(message.clone());
+            }
+            Ok(Box::new(MockVssResource {
+                device_path: self.device_path.clone(),
+                drop_delay: self.drop_delay,
+                drops: self.drops.clone(),
+                drop_threads: self.drop_threads.clone(),
+            }))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1676,6 +2071,64 @@ mod frame_tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn vss_protocol_variants_serialize_with_expected_tags_and_roundtrip() {
+        let create = HostToHelper::CreateSnapshot {
+            session_id: 3,
+            volume_root: r"C:\".into(),
+        };
+        assert_eq!(serde_json::to_value(&create).unwrap()["kind"], "create_snapshot");
+        let release = HostToHelper::ReleaseSnapshot { session_id: 3 };
+        assert_eq!(serde_json::to_value(&release).unwrap()["kind"], "release_snapshot");
+
+        let ready = HelperToHost::SnapshotReady {
+            session_id: 3,
+            device_path: r"\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy1".into(),
+        };
+        assert_eq!(serde_json::to_value(&ready).unwrap()["kind"], "snapshot_ready");
+        let failed = HelperToHost::SnapshotFailed {
+            session_id: 3,
+            message: "boom".into(),
+        };
+        assert_eq!(serde_json::to_value(&failed).unwrap()["kind"], "snapshot_failed");
+        let released = HelperToHost::SnapshotReleased { session_id: 3 };
+        assert_eq!(serde_json::to_value(&released).unwrap()["kind"], "snapshot_released");
+
+        let mut cursor = io::Cursor::new(encode_frame(&create).unwrap());
+        assert!(matches!(
+            read_frame::<_, HostToHelper>(&mut cursor).unwrap(),
+            HostToHelper::CreateSnapshot { session_id: 3, .. }
+        ));
+        let mut cursor = io::Cursor::new(encode_frame(&ready).unwrap());
+        assert!(matches!(
+            read_frame::<_, HelperToHost>(&mut cursor).unwrap(),
+            HelperToHost::SnapshotReady { session_id: 3, .. }
+        ));
+        let mut cursor = io::Cursor::new(encode_frame(&failed).unwrap());
+        assert!(matches!(
+            read_frame::<_, HelperToHost>(&mut cursor).unwrap(),
+            HelperToHost::SnapshotFailed { session_id: 3, .. }
+        ));
+        let mut cursor = io::Cursor::new(encode_frame(&released).unwrap());
+        assert!(matches!(
+            read_frame::<_, HelperToHost>(&mut cursor).unwrap(),
+            HelperToHost::SnapshotReleased { session_id: 3 }
+        ));
+    }
+
+    #[test]
+    fn local_volume_root_validation_accepts_only_drive_roots() {
+        assert!(is_valid_local_volume_root(r"C:\"));
+        assert!(is_valid_local_volume_root("d:\\"));
+        assert!(is_valid_local_volume_root("C:/"));
+        assert_eq!(normalize_local_volume_root("d:\\").as_deref(), Some(r"D:\"));
+        assert_eq!(normalize_local_volume_root("c:/").as_deref(), Some(r"C:\"));
+        for bad in ["C:", r"C:\Users", r"\\server\share\", r"\\?\C:\", "", "1:\\", "CC:\\"] {
+            assert!(!is_valid_local_volume_root(bad), "应拒绝: {bad:?}");
+            assert!(normalize_local_volume_root(bad).is_none(), "应拒绝: {bad:?}");
+        }
     }
 }
 
@@ -2542,5 +2995,333 @@ mod manager_tests {
         conn2.shutdown();
         srv1.join().unwrap();
         srv2.join().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod vss_tests {
+    use super::*;
+    use crate::helper::test_support::MockVssProvider;
+    use std::net::TcpListener;
+    use std::thread::ThreadId;
+
+    const DEVICE: &str = r"\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy9";
+
+    struct PanicScanner;
+
+    impl HelperScanner for PanicScanner {
+        fn run_mft(
+            &self,
+            _cfg: Config,
+            _migrations: Vec<Migration>,
+            _excluded_paths: Vec<String>,
+            _cancel: Arc<AtomicBool>,
+            _on_progress: Arc<dyn Fn(ScanProgressEvent) + Send + Sync>,
+        ) -> Result<(TreeStore, ScanDiagnostics), ScanDriveError> {
+            panic!("VSS 测试不应调用扫描器");
+        }
+    }
+
+    fn tcp_pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(addr).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        client.set_nodelay(true).unwrap();
+        server.set_nodelay(true).unwrap();
+        (client, server)
+    }
+
+    fn client_handshake(client: &mut TcpStream, expected_token: &str) {
+        client.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let hello: HelperToHost = read_frame(client).unwrap();
+        match hello {
+            HelperToHost::Hello { token } => assert_eq!(token, expected_token),
+            other => panic!("期望 Hello，实际 {other:?}"),
+        }
+        write_frame(client, &HostToHelper::Welcome).unwrap();
+        let ready: HelperToHost = read_frame(client).unwrap();
+        assert!(matches!(ready, HelperToHost::Ready));
+        client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    }
+
+    struct VssHelperHarness {
+        client: TcpStream,
+        loop_thread_id: ThreadId,
+        handle: thread::JoinHandle<HelperLoopExit>,
+    }
+
+    fn spawn_vss_helper(
+        provider: Arc<dyn VssSnapshotProvider>,
+        max_hold: Duration,
+        idle_timeout: Duration,
+    ) -> VssHelperHarness {
+        let (mut client, server) = tcp_pair();
+        let (tid_tx, tid_rx) = mpsc::channel::<ThreadId>();
+        let handle = thread::spawn(move || {
+            let _ = tid_tx.send(thread::current().id());
+            run_helper_loop_inner(
+                server,
+                "vss-tok".to_string(),
+                Arc::new(PanicScanner),
+                0,
+                idle_timeout,
+                Duration::from_secs(3),
+                provider,
+                max_hold,
+            )
+        });
+        let loop_thread_id = tid_rx.recv().unwrap();
+        client_handshake(&mut client, "vss-tok");
+        VssHelperHarness {
+            client,
+            loop_thread_id,
+            handle,
+        }
+    }
+
+    fn read_msg(client: &mut TcpStream, timeout: Duration) -> HelperToHost {
+        client.set_read_timeout(Some(timeout)).unwrap();
+        read_frame(client).expect("读取 helper 消息失败")
+    }
+
+    fn create_session(h: &mut VssHelperHarness, session_id: u64, root: &str) -> HelperToHost {
+        write_frame(
+            &mut h.client,
+            &HostToHelper::CreateSnapshot {
+                session_id,
+                volume_root: root.to_string(),
+            },
+        )
+        .unwrap();
+        read_msg(&mut h.client, Duration::from_secs(3))
+    }
+
+    fn wait_until(timeout: Duration, mut cond: impl FnMut() -> bool) {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if cond() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(cond(), "等待条件超时 ({timeout:?})");
+    }
+
+    #[test]
+    fn vss_snapshot_roundtrip_runs_on_dedicated_thread() {
+        let provider = Arc::new(MockVssProvider::ok(DEVICE));
+        let mut h = spawn_vss_helper(provider.clone(), Duration::from_secs(10), Duration::from_secs(30));
+        match create_session(&mut h, 1, r"C:\") {
+            HelperToHost::SnapshotReady { session_id, device_path } => {
+                assert_eq!(session_id, 1);
+                assert_eq!(device_path, DEVICE);
+            }
+            other => panic!("期望 SnapshotReady，实际 {other:?}"),
+        }
+        write_frame(&mut h.client, &HostToHelper::ReleaseSnapshot { session_id: 1 }).unwrap();
+        match read_msg(&mut h.client, Duration::from_secs(3)) {
+            HelperToHost::SnapshotReleased { session_id } => assert_eq!(session_id, 1),
+            other => panic!("期望 SnapshotReleased，实际 {other:?}"),
+        }
+        wait_until(Duration::from_secs(2), || provider.drop_count() == 1);
+        let create_tid = provider.create_threads.lock().unwrap()[0];
+        let drop_tid = provider.drop_threads.lock().unwrap()[0];
+        assert_eq!(create_tid, drop_tid, "创建与释放必须在同一专用线程");
+        assert_ne!(create_tid, h.loop_thread_id, "不得占用 helper 主循环线程");
+        write_frame(&mut h.client, &HostToHelper::Shutdown).unwrap();
+        assert_eq!(h.handle.join().unwrap(), HelperLoopExit::Shutdown);
+    }
+
+    #[test]
+    fn volume_root_is_normalized_before_provider_call() {
+        let provider = Arc::new(MockVssProvider::ok(DEVICE));
+        let mut h = spawn_vss_helper(provider.clone(), Duration::from_secs(10), Duration::from_secs(30));
+        assert!(matches!(create_session(&mut h, 1, "d:/"), HelperToHost::SnapshotReady { .. }));
+        assert_eq!(
+            provider.create_roots.lock().unwrap().as_slice(),
+            &[r"D:\".to_string()]
+        );
+        write_frame(&mut h.client, &HostToHelper::ReleaseSnapshot { session_id: 1 }).unwrap();
+        let _ = read_msg(&mut h.client, Duration::from_secs(3));
+        write_frame(&mut h.client, &HostToHelper::Shutdown).unwrap();
+        let _ = h.handle.join().unwrap();
+    }
+
+    #[test]
+    fn duplicate_session_id_rejected_without_breaking_existing_snapshot() {
+        let provider = Arc::new(MockVssProvider::ok(DEVICE));
+        let mut h = spawn_vss_helper(provider.clone(), Duration::from_secs(10), Duration::from_secs(30));
+        assert!(matches!(create_session(&mut h, 5, r"C:\"), HelperToHost::SnapshotReady { .. }));
+        match create_session(&mut h, 5, r"C:\") {
+            HelperToHost::SnapshotFailed { session_id, message } => {
+                assert_eq!(session_id, 5);
+                assert!(message.contains("冲突"), "message={message}");
+            }
+            other => panic!("期望 SnapshotFailed，实际 {other:?}"),
+        }
+        assert_eq!(provider.create_calls.load(Ordering::SeqCst), 1);
+        write_frame(&mut h.client, &HostToHelper::ReleaseSnapshot { session_id: 5 }).unwrap();
+        assert!(matches!(
+            read_msg(&mut h.client, Duration::from_secs(3)),
+            HelperToHost::SnapshotReleased { session_id: 5 }
+        ));
+        wait_until(Duration::from_secs(2), || provider.drop_count() == 1);
+        write_frame(&mut h.client, &HostToHelper::Shutdown).unwrap();
+        let _ = h.handle.join().unwrap();
+    }
+
+    #[test]
+    fn concurrent_sessions_limited_to_four() {
+        let provider = Arc::new(MockVssProvider::ok(DEVICE));
+        let mut h = spawn_vss_helper(provider.clone(), Duration::from_secs(10), Duration::from_secs(30));
+        for sid in 1..=4u64 {
+            match create_session(&mut h, sid, r"C:\") {
+                HelperToHost::SnapshotReady { session_id, .. } => assert_eq!(session_id, sid),
+                other => panic!("session {sid} 期望 SnapshotReady，实际 {other:?}"),
+            }
+        }
+        match create_session(&mut h, 5, r"C:\") {
+            HelperToHost::SnapshotFailed { session_id, message } => {
+                assert_eq!(session_id, 5);
+                assert!(message.contains("上限"), "message={message}");
+            }
+            other => panic!("期望 SnapshotFailed，实际 {other:?}"),
+        }
+        for sid in 1..=4u64 {
+            write_frame(&mut h.client, &HostToHelper::ReleaseSnapshot { session_id: sid }).unwrap();
+        }
+        let mut released = Vec::new();
+        for _ in 0..4 {
+            match read_msg(&mut h.client, Duration::from_secs(3)) {
+                HelperToHost::SnapshotReleased { session_id } => released.push(session_id),
+                other => panic!("期望 SnapshotReleased，实际 {other:?}"),
+            }
+        }
+        released.sort();
+        assert_eq!(released, vec![1, 2, 3, 4]);
+        wait_until(Duration::from_secs(2), || provider.drop_count() == 4);
+        write_frame(&mut h.client, &HostToHelper::Shutdown).unwrap();
+        let _ = h.handle.join().unwrap();
+    }
+
+    #[test]
+    fn invalid_volume_root_rejected_without_calling_provider() {
+        let provider = Arc::new(MockVssProvider::ok(DEVICE));
+        let mut h = spawn_vss_helper(provider.clone(), Duration::from_secs(10), Duration::from_secs(30));
+        match create_session(&mut h, 1, r"C:\Users") {
+            HelperToHost::SnapshotFailed { session_id, message } => {
+                assert_eq!(session_id, 1);
+                assert!(message.contains("非法"), "message={message}");
+            }
+            other => panic!("期望 SnapshotFailed，实际 {other:?}"),
+        }
+        assert_eq!(provider.create_calls.load(Ordering::SeqCst), 0);
+        write_frame(&mut h.client, &HostToHelper::Shutdown).unwrap();
+        let _ = h.handle.join().unwrap();
+    }
+
+    #[test]
+    fn provider_failure_returns_snapshot_failed() {
+        let provider = Arc::new(MockVssProvider::failing("VSS 服务不可用"));
+        let mut h = spawn_vss_helper(provider.clone(), Duration::from_secs(10), Duration::from_secs(30));
+        match create_session(&mut h, 1, r"C:\") {
+            HelperToHost::SnapshotFailed { session_id, message } => {
+                assert_eq!(session_id, 1);
+                assert_eq!(message, "VSS 服务不可用");
+            }
+            other => panic!("期望 SnapshotFailed，实际 {other:?}"),
+        }
+        assert_eq!(provider.drop_count(), 0);
+        write_frame(&mut h.client, &HostToHelper::Shutdown).unwrap();
+        let _ = h.handle.join().unwrap();
+    }
+
+    #[test]
+    fn release_does_not_block_ping() {
+        let provider = Arc::new(MockVssProvider {
+            drop_delay: Duration::from_millis(400),
+            ..MockVssProvider::ok(DEVICE)
+        });
+        let mut h = spawn_vss_helper(provider.clone(), Duration::from_secs(10), Duration::from_secs(30));
+        assert!(matches!(create_session(&mut h, 1, r"C:\"), HelperToHost::SnapshotReady { .. }));
+        write_frame(&mut h.client, &HostToHelper::ReleaseSnapshot { session_id: 1 }).unwrap();
+        write_frame(&mut h.client, &HostToHelper::Ping).unwrap();
+        let start = Instant::now();
+        let mut saw_pong = false;
+        while start.elapsed() < Duration::from_secs(1) {
+            match read_msg(&mut h.client, Duration::from_millis(500)) {
+                HelperToHost::Pong => {
+                    saw_pong = true;
+                    break;
+                }
+                HelperToHost::SnapshotReleased { .. } => {}
+                other => panic!("意外消息 {other:?}"),
+            }
+        }
+        assert!(saw_pong, "释放快照期间主循环必须照常回 Pong");
+        assert!(start.elapsed() < Duration::from_secs(1), "Pong 不应等待慢速 drop");
+        wait_until(Duration::from_secs(3), || provider.drop_count() == 1);
+        write_frame(&mut h.client, &HostToHelper::Shutdown).unwrap();
+        let _ = h.handle.join().unwrap();
+    }
+
+    #[test]
+    fn client_disconnect_releases_snapshots() {
+        let provider = Arc::new(MockVssProvider::ok(DEVICE));
+        let mut h = spawn_vss_helper(provider.clone(), Duration::from_secs(10), Duration::from_secs(30));
+        assert!(matches!(create_session(&mut h, 1, r"C:\"), HelperToHost::SnapshotReady { .. }));
+        drop(h.client);
+        let exit = h.handle.join().unwrap();
+        assert_eq!(exit, HelperLoopExit::Eof);
+        assert_eq!(provider.drop_count(), 1, "TCP 断开后必须回收未释放快照");
+    }
+
+    #[test]
+    fn max_hold_timeout_auto_releases_snapshot() {
+        let provider = Arc::new(MockVssProvider::ok(DEVICE));
+        let mut h = spawn_vss_helper(provider.clone(), Duration::from_millis(300), Duration::from_secs(30));
+        assert!(matches!(create_session(&mut h, 1, r"C:\"), HelperToHost::SnapshotReady { .. }));
+        match read_msg(&mut h.client, Duration::from_secs(3)) {
+            HelperToHost::SnapshotReleased { session_id } => assert_eq!(session_id, 1),
+            other => panic!("期望 SnapshotReleased，实际 {other:?}"),
+        }
+        wait_until(Duration::from_secs(2), || provider.drop_count() == 1);
+        write_frame(&mut h.client, &HostToHelper::Shutdown).unwrap();
+        let _ = h.handle.join().unwrap();
+    }
+
+    #[test]
+    fn unknown_release_is_idempotent_and_ping_still_works() {
+        let provider = Arc::new(MockVssProvider::ok(DEVICE));
+        let mut h = spawn_vss_helper(provider.clone(), Duration::from_secs(10), Duration::from_secs(30));
+        write_frame(&mut h.client, &HostToHelper::ReleaseSnapshot { session_id: 999 }).unwrap();
+        write_frame(&mut h.client, &HostToHelper::Ping).unwrap();
+        assert!(matches!(
+            read_msg(&mut h.client, Duration::from_secs(3)),
+            HelperToHost::Pong
+        ));
+        write_frame(&mut h.client, &HostToHelper::Shutdown).unwrap();
+        let _ = h.handle.join().unwrap();
+    }
+
+    #[test]
+    fn idle_timeout_waits_while_snapshot_is_active() {
+        let provider = Arc::new(MockVssProvider::ok(DEVICE));
+        let mut h = spawn_vss_helper(provider.clone(), Duration::from_secs(10), Duration::from_millis(300));
+        assert!(matches!(create_session(&mut h, 1, r"C:\"), HelperToHost::SnapshotReady { .. }));
+        thread::sleep(Duration::from_millis(700));
+        write_frame(&mut h.client, &HostToHelper::Ping).unwrap();
+        assert!(
+            matches!(read_msg(&mut h.client, Duration::from_secs(3)), HelperToHost::Pong),
+            "持有活跃快照期间不应因空闲超时退出"
+        );
+        write_frame(&mut h.client, &HostToHelper::ReleaseSnapshot { session_id: 1 }).unwrap();
+        assert!(matches!(
+            read_msg(&mut h.client, Duration::from_secs(3)),
+            HelperToHost::SnapshotReleased { session_id: 1 }
+        ));
+        let exit = h.handle.join().unwrap();
+        assert_eq!(exit, HelperLoopExit::IdleTimeout);
     }
 }
