@@ -14,6 +14,7 @@ pub mod safety;
 pub mod scanner;
 pub mod store;
 pub mod vss;
+pub mod vss_lease;
 
 #[cfg(windows)]
 pub mod win32;
