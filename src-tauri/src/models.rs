@@ -359,6 +359,16 @@ pub struct ScanPatchedEvent {
     pub removed_prefix: String,
 }
 
+// ===== VSS degraded event (后端 emit -> 前端) =====
+
+/// UAC 被取消或本次运行已拒绝管理员授权时，主进程自动改用普通模式迁移。
+/// 前端监听 `dayu://vss-degraded` 后关闭 VSS 勾选并展示提示横幅。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VssDegradedEvent {
+    pub reason: String,
+}
+
 // ===== Precheck =====
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -368,8 +378,8 @@ pub struct PrecheckReport {
     pub blockers: Vec<String>,
     pub source_size_bytes: u64,
     pub target_free_bytes: u64,
-    /// 当前进程是否以管理员身份运行——决定能否启用 VSS 卷影快照
-    /// 绕过被占用文件。非管理员时前端禁用 VSS 选项并提示提权。
+    /// 当前环境是否支持 VSS 卷影快照。Windows 上恒为 true（快照可由隐藏
+    /// helper 创建）；非 Windows 预览为 false，前端禁用 VSS 选项。
     pub vss_available: bool,
 }
 
@@ -506,5 +516,14 @@ mod tests {
             let v = serde_json::to_value(&failure).unwrap();
             assert_eq!(v, expected, "{:?}", failure);
         }
+    }
+
+    #[test]
+    fn vss_degraded_event_serializes_camel_case() {
+        let v = serde_json::to_value(VssDegradedEvent {
+            reason: "未获得快照管理员授权".into(),
+        })
+        .unwrap();
+        assert_eq!(v, serde_json::json!({ "reason": "未获得快照管理员授权" }));
     }
 }

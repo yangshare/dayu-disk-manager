@@ -11,8 +11,6 @@ const mocks = vi.hoisted(() => ({
   expandNode: vi.fn(),
   revealNode: vi.fn(),
   listRecommended: vi.fn(),
-  restartElevated: vi.fn(),
-  takeStartupScanIntent: vi.fn(),
   cancelScan: vi.fn(),
   onProgress: vi.fn(),
   onScanProgress: vi.fn(),
@@ -94,7 +92,6 @@ beforeEach(() => {
   mocks.expandNode.mockReset().mockResolvedValue(page([], null))
   mocks.revealNode.mockReset().mockResolvedValue([])
   mocks.listRecommended.mockReset().mockResolvedValue([])
-  mocks.restartElevated.mockReset().mockResolvedValue(true)
   mocks.cancelScan.mockReset().mockResolvedValue(true)
   mocks.onScanProgress.mockResolvedValue(vi.fn())
   mocks.onScanInvalidated.mockImplementation(async (handler: (event: ScanInvalidatedEvent) => void) => {
@@ -139,38 +136,38 @@ describe('scan 状态机', () => {
     expect(typeof store.scanStartedAt).toBe('number')
   })
 
-  it('接受提权后调用 restartElevated，成功时不继续 filesystem', async () => {
-    mocks.scanDrive.mockResolvedValueOnce({ kind: 'needs_elevation' }).mockResolvedValueOnce(complete('elevated'))
+  it('收到 needs_elevation 时不弹窗不重启，静默降级 filesystem 完成扫描', async () => {
+    mocks.scanDrive.mockReset()
+      .mockResolvedValueOnce({ kind: 'needs_elevation' })
+      .mockResolvedValueOnce(complete('fs', 'filesystem'))
     const store = useScanStore()
 
     await store.scan('auto')
 
-    expect(mocks.restartElevated).toHaveBeenCalledTimes(1)
-    expect(mocks.scanDrive).toHaveBeenCalledTimes(1)
-    expect(store.scanId).toBe(null)
+    expect(mocks.scanDrive).toHaveBeenCalledTimes(2)
+    expect(mocks.scanDrive).toHaveBeenNthCalledWith(1, 'auto')
+    expect(mocks.scanDrive).toHaveBeenNthCalledWith(2, 'filesystem')
+    expect(globalThis.confirm).not.toHaveBeenCalled()
+    expect(store.source).toBe('filesystem')
+    expect(store.scanId).toBe('fs')
+    expect(store.loading).toBe(false)
+    expect(store.error).toBe(null)
   })
 
-  it('拒绝提权直接进入 filesystem', async () => {
-    vi.stubGlobal('confirm', vi.fn(() => false))
-    mocks.scanDrive.mockResolvedValueOnce({ kind: 'needs_elevation' }).mockResolvedValueOnce(complete('fs', 'filesystem'))
+  it('连续返回 needs_elevation 时也只按 filesystem 降级而不进入重启循环', async () => {
+    mocks.scanDrive.mockReset()
+      .mockResolvedValueOnce({ kind: 'needs_elevation' })
+      .mockResolvedValueOnce({ kind: 'needs_elevation' })
+      .mockResolvedValueOnce(complete('fs-retry', 'filesystem'))
     const store = useScanStore()
 
     await store.scan('auto')
 
-    expect(mocks.restartElevated).not.toHaveBeenCalled()
+    expect(globalThis.confirm).not.toHaveBeenCalled()
     expect(mocks.scanDrive).toHaveBeenNthCalledWith(2, 'filesystem')
+    expect(mocks.scanDrive).toHaveBeenNthCalledWith(3, 'filesystem')
     expect(store.source).toBe('filesystem')
-  })
-
-  it('UAC 取消或启动失败时仍提供 filesystem 选择', async () => {
-    mocks.restartElevated.mockRejectedValueOnce(new Error('用户取消 UAC 提权'))
-    mocks.scanDrive.mockResolvedValueOnce({ kind: 'needs_elevation' }).mockResolvedValueOnce(complete('fs', 'filesystem'))
-    const store = useScanStore()
-
-    await store.scan('auto')
-
-    expect(mocks.scanDrive).toHaveBeenNthCalledWith(2, 'filesystem')
-    expect(store.source).toBe('filesystem')
+    expect(store.scanId).toBe('fs-retry')
   })
 
   it('接受快速扫描失败降级后实际调用 filesystem', async () => {

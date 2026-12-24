@@ -13,8 +13,6 @@ const mocks = vi.hoisted(() => ({
   revealNode: vi.fn(),
   listRecommended: vi.fn(),
   openDirectory: vi.fn(),
-  restartElevated: vi.fn(),
-  takeStartupScanIntent: vi.fn(),
   cancelScan: vi.fn(),
   onScanProgress: vi.fn(),
   onScanInvalidated: vi.fn(),
@@ -29,8 +27,6 @@ vi.mock('../ipc/invoke', () => ({
     revealNode: mocks.revealNode,
     listRecommended: mocks.listRecommended,
     openDirectory: mocks.openDirectory,
-    restartElevated: mocks.restartElevated,
-    takeStartupScanIntent: mocks.takeStartupScanIntent,
     cancelScan: mocks.cancelScan,
   },
 }))
@@ -129,8 +125,6 @@ beforeEach(async () => {
   mocks.revealNode.mockReset().mockResolvedValue([])
   mocks.listRecommended.mockReset().mockResolvedValue([])
   mocks.openDirectory.mockReset().mockResolvedValue(undefined)
-  mocks.restartElevated.mockReset().mockResolvedValue(true)
-  mocks.takeStartupScanIntent.mockReset().mockResolvedValue(false)
   mocks.cancelScan.mockReset().mockResolvedValue(true)
   mocks.onScanProgress.mockReset().mockImplementation(async (handler: (event: ScanProgressEvent) => void) => {
     progressHandler = handler

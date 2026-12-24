@@ -1,7 +1,5 @@
 import { defineStore } from 'pinia'
 import { onScopeDispose, ref } from 'vue'
-import { isTauri } from '@tauri-apps/api/core'
-import { getCurrentWindow } from '@tauri-apps/api/window'
 import type { UnlistenFn } from '@tauri-apps/api/event'
 import { ipc } from '../ipc/invoke'
 import { onScanInvalidated, onScanPatched, onScanProgress } from '../ipc/events'
@@ -13,7 +11,6 @@ import { isStaleScanError } from '../ipc/types'
 import { logger } from '../ipc/log'
 
 const PAGE_SIZE = 200
-const appWindow = isTauri() ? getCurrentWindow() : null
 
 function failureDescription(reason: FastScanFailure): string {
   switch (reason.kind) {
@@ -233,21 +230,7 @@ export const useScanStore = defineStore('scan', () => {
           return
         }
         if (result.kind === 'needs_elevation') {
-          const accepted = userConfirm('需要管理员权限读取卷元数据。是否重启并使用 MFT 快速扫描？')
-          if (!accepted) {
-            mode = 'filesystem'
-            continue
-          }
-          try {
-            const restarted = await ipc.restartElevated()
-            if (restarted) {
-              // 已确认提权重启：直接销毁旧窗口，绕过关闭确认弹窗。
-              try { await appWindow?.destroy() } catch { /* 提权实例会继续工作 */ }
-              return
-            }
-          } catch {
-            error.value = '无法启动管理员扫描，已切换到文件系统扫描。'
-          }
+          // 防御性兜底：后端已通过隐藏 helper 或本地降级处理，不再弹窗、重启或销毁窗口。
           mode = 'filesystem'
           continue
         }

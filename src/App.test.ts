@@ -8,7 +8,7 @@ const mocks = vi.hoisted(() => ({
   destroy: vi.fn(),
   close: vi.fn(),
   ask: vi.fn(),
-  takeStartupScanIntent: vi.fn(),
+  scanDrive: vi.fn(),
   checkForUpdates: vi.fn(),
 }))
 
@@ -29,7 +29,7 @@ vi.mock('vue-router', () => ({
   RouterLink: { name: 'RouterLink', render: () => null },
 }))
 vi.mock('./ipc/invoke', () => ({
-  ipc: { takeStartupScanIntent: mocks.takeStartupScanIntent },
+  ipc: { scanDrive: mocks.scanDrive },
 }))
 vi.mock('./ipc/events', () => ({
   onScanProgress: vi.fn(async () => () => {}),
@@ -56,7 +56,7 @@ beforeEach(async () => {
     return vi.fn()
   })
   mocks.ask.mockReset().mockResolvedValue(false)
-  mocks.takeStartupScanIntent.mockReset().mockResolvedValue(false)
+  mocks.scanDrive.mockReset()
   mocks.checkForUpdates.mockReset().mockResolvedValue(undefined)
   mocks.destroy.mockReset().mockResolvedValue(undefined)
   mocks.close.mockReset().mockResolvedValue(undefined)
@@ -143,5 +143,12 @@ describe('App 关闭窗口确认', () => {
     const wrapper = await mountApp()
     await wrapper.get('.traffic-close').trigger('click')
     expect(mocks.close).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('App 启动行为', () => {
+  it('挂载后不自动发起扫描 IPC', async () => {
+    await mountApp()
+    expect(mocks.scanDrive).not.toHaveBeenCalled()
   })
 })

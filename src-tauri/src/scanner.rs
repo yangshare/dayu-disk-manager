@@ -12,6 +12,8 @@ use std::sync::{Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use serde::{Deserialize, Serialize};
+
 use crate::junction;
 #[cfg(windows)]
 use crate::mft::{enumerate_mft, MftFileReader};
@@ -1221,7 +1223,7 @@ pub fn aggregate_and_exclude(graph: &mut DirectoryGraph, normalized_excluded: &[
 // ===== TreeStore =====
 
 /// 不可变树快照，供分页 / reveal / recommended 查询。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TreeStore {
     pub(crate) scan_id: String,
     pub(crate) source: ScanSource,
@@ -4300,6 +4302,160 @@ mod tests {
                 "ExistingLink 精确状态不被 ContainsMigrated 覆盖"
             );
             assert_eq!(store.node(r"C:\A").unwrap().size_bytes, 200);
+        }
+
+        #[test]
+        fn tree_store_serde_roundtrip_preserves_queries_and_patch() {
+            use std::collections::HashMap;
+            let mk = |path: &str,
+                      name: &str,
+                      depth: u32,
+                      size: u64,
+                      status: Option<ScanItemStatus>,
+                      access: AccessState,
+                      preset: Option<&str>| TreeNode {
+                path: path.to_string(),
+                display_name: name.to_string(),
+                size_bytes: size,
+                linked_target_size_bytes: None,
+                file_count: 4,
+                dir_count: 2,
+                depth,
+                is_reparse: false,
+                reparse_tag: None,
+                is_junction: false,
+                access_state: access,
+                matched_preset: preset.map(|s| s.to_string()),
+                category: preset.map(|_| PresetCategory::DevCache),
+                auto_migrate: preset.is_some(),
+                scan_status: status,
+                migration_id: None,
+                child_count: 1,
+                filtered_child_count: 1,
+            };
+            let mut nodes: HashMap<String, TreeNode> = HashMap::new();
+            nodes.insert(
+                r"c:\中文目录".to_string(),
+                mk(r"C:\中文目录", "中文目录", 1, 2000, None, AccessState::Accessible, None),
+            );
+            let mut child_a = mk(
+                r"C:\中文目录\子项目A",
+                "子项目A",
+                2,
+                1200,
+                Some(ScanItemStatus::ContainsLink),
+                AccessState::Accessible,
+                Some("p1"),
+            );
+            child_a.is_reparse = true;
+            child_a.reparse_tag = Some(crate::mft::IO_REPARSE_TAG_MOUNT_POINT);
+            child_a.is_junction = true;
+            nodes.insert(r"c:\中文目录\子项目a".to_string(), child_a);
+            nodes.insert(
+                r"c:\中文目录\缓存".to_string(),
+                mk(
+                    r"C:\中文目录\缓存",
+                    "缓存",
+                    2,
+                    800,
+                    Some(ScanItemStatus::MigrationPending),
+                    AccessState::Inaccessible,
+                    Some("p1"),
+                ),
+            );
+            let mut children = HashMap::new();
+            children.insert(r"c:\".to_string(), vec![r"c:\中文目录".to_string()]);
+            children.insert(
+                r"c:\中文目录".to_string(),
+                vec![r"c:\中文目录\子项目a".to_string(), r"c:\中文目录\缓存".to_string()],
+            );
+            let mut parent = HashMap::new();
+            parent.insert(r"c:\中文目录".to_string(), r"c:\".to_string());
+            parent.insert(r"c:\中文目录\子项目a".to_string(), r"c:\中文目录".to_string());
+            parent.insert(r"c:\中文目录\缓存".to_string(), r"c:\中文目录".to_string());
+
+            let summary = RootFileSummary {
+                direct_file_size_bytes: 100,
+                direct_file_count: 2,
+                system_metadata_size_bytes: Some(64),
+                total_known_size_bytes: 2100,
+                incomplete: false,
+            };
+            let original = TreeStore::from_parts(
+                "serde-中文-scan".to_string(),
+                ScanSource::Mft,
+                summary,
+                nodes,
+                children,
+                parent,
+                vec![r"c:\中文目录".to_string()],
+                1,
+                vec![r"c:\中文目录\子项目a".to_string()],
+            );
+
+            let json = serde_json::to_string(&original).expect("TreeStore 序列化失败");
+            assert!(json.contains("中文目录"), "JSON 应直接包含 UTF-8 中文");
+            let mut decoded: TreeStore =
+                serde_json::from_str(&json).expect("TreeStore 反序列化失败");
+
+            assert_eq!(decoded.scan_id(), original.scan_id());
+            assert_eq!(decoded.source(), original.source());
+            assert_eq!(decoded.filtered_root_count(), original.filtered_root_count());
+            assert_eq!(decoded.root_file_summary(), original.root_file_summary());
+            assert_eq!(
+                serde_json::to_value(decoded.roots()).unwrap(),
+                serde_json::to_value(original.roots()).unwrap()
+            );
+            assert_eq!(
+                serde_json::to_value(decoded.children_page(r"C:\中文目录", 0, 10)).unwrap(),
+                serde_json::to_value(original.children_page(r"C:\中文目录", 0, 10)).unwrap()
+            );
+            assert_eq!(
+                serde_json::to_value(decoded.reveal_pages(r"C:\中文目录\缓存", 10).unwrap())
+                    .unwrap(),
+                serde_json::to_value(original.reveal_pages(r"C:\中文目录\缓存", 10).unwrap())
+                    .unwrap()
+            );
+            assert_eq!(
+                serde_json::to_value(decoded.recommended()).unwrap(),
+                serde_json::to_value(original.recommended()).unwrap()
+            );
+
+            let mig = Migration {
+                id: "m-rt".into(),
+                schema_version: 1,
+                source: r"C:\中文目录\子项目A".into(),
+                target: r"D:\Migrated\a".into(),
+                old_path: String::new(),
+                preset: None,
+                created_at: "2026-12-23T00:00:00Z".into(),
+                status: MigrationStatus::Active,
+                source_volume_serial: "C".into(),
+                target_volume_serial: "D".into(),
+                recycle_bin_ref: String::new(),
+                pending_cleanup: None,
+            };
+            let patch_before = {
+                let mut copy = original.clone();
+                copy.apply_migration_patch(&mig, true)
+            };
+            let patch_after = decoded.apply_migration_patch(&mig, true);
+            assert!(patch_before.is_some() && patch_after.is_some());
+            assert_eq!(
+                serde_json::to_value(patch_after.as_ref().map(|p| &p.updated_nodes)).unwrap(),
+                serde_json::to_value(patch_before.as_ref().map(|p| &p.updated_nodes)).unwrap()
+            );
+            let mut expected_after = original.clone();
+            expected_after.apply_migration_patch(&mig, true);
+            assert_eq!(
+                serde_json::to_value(decoded.roots()).unwrap(),
+                serde_json::to_value(expected_after.roots()).unwrap()
+            );
+            assert_eq!(
+                serde_json::to_value(decoded.children_page(r"C:\中文目录", 0, 10)).unwrap(),
+                serde_json::to_value(expected_after.children_page(r"C:\中文目录", 0, 10))
+                    .unwrap()
+            );
         }
     }
 

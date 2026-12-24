@@ -85,6 +85,10 @@ export interface ProgressEvent {
   transfer?: TransferProgress
 }
 
+export interface VssDegradedEvent {
+  reason: string
+}
+
 export type ScanSource = 'mft' | 'filesystem'
 export type ScanMode = 'auto' | 'mft' | 'filesystem'
 

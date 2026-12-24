@@ -201,13 +201,13 @@ mod imp {
     }
 
     /// 把 HRESULT 映射为用户可读的 `AppError`。
-    /// `E_ACCESSDENIED`（含非提权）→ Conflict 引导提权；其余 → Vss 含错误码。
+    /// `E_ACCESSDENIED`（含非提权）→ Conflict（需要管理员权限授权，不引导重启进程）；其余 → Vss 含错误码。
     fn map_hresult(hr: Hr, op: &str) -> AppError {
         let code = hr.0 as u32;
         // HRESULT_FROM_WIN32(ERROR_ACCESS_DENIED) = 0x80070005
         if code == 0x8007_0005 {
             return AppError::Conflict(format!(
-                "VSS 操作「{op}」被拒绝访问：需要管理员权限，请以管理员身份重新启动本程序"
+                "VSS 操作「{op}」被拒绝访问：需要管理员权限授权"
             ));
         }
         AppError::Vss(format!("VSS 操作「{op}」失败: 0x{code:08X}"))

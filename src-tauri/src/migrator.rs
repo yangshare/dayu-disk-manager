@@ -8,7 +8,7 @@ use crate::models::{
     HistoryEntry, Migration, MigrationStatus, OperationOutcome, ProgressEvent, TransferProgress,
 };
 use crate::store::Store;
-use crate::vss::{shadow_path, SnapshotGuard};
+use crate::vss::shadow_path;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -178,11 +178,10 @@ pub fn migrate(
     migrate_with_snapshot(ops, store, journal, history, plan, on_progress, cancel, None)
 }
 
-/// 带 VSS 快照的迁移。`snapshot` 非空时读源走卷影副本，且跳过增量同步。
+/// 带 VSS 快照的迁移。`snapshot_device` 非空时读源走卷影副本，且跳过增量同步。
 ///
-/// 快照必须在**调用线程**内构造与释放（COM 线程亲和性），由调用方（commands.rs）
-/// 在同一 `spawn_blocking` 闭包内创建后传入。guard 在本函数返回时 drop，
-/// 末尾的 store/history/journal 命根子调用已完成后才释放。
+/// 快照本身由调用方（`vss_lease::acquire_vss_lease` 返回的 `VssLease`）持有并保证
+/// 在整个迁移期间存活；本函数只用设备路径构造 `SrcResolver`，不负责快照释放。
 pub fn migrate_with_snapshot(
     ops: &dyn FileOps,
     store: &Store,
@@ -191,13 +190,10 @@ pub fn migrate_with_snapshot(
     plan: &MigratePlan,
     on_progress: &dyn Fn(ProgressEvent),
     cancel: &AtomicBool,
-    snapshot: Option<SnapshotGuard>,
+    snapshot_device: Option<&str>,
 ) -> Result<(Migration, OperationOutcome), (AppError, OperationOutcome)> {
     // 读源解析器：VSS 模式下读源走快照设备路径；非 VSS 走原始路径。
-    let device = snapshot.as_ref().map(|g| g.device_path());
-    let resolver = SrcResolver::new(&plan.src, device);
-    // snapshot 作为参数自然持有到函数返回：所有 store/history/journal 命根子调用
-    // 完成后才随返回 drop，释放快照（BackupComplete + DeleteSnapshots）。
+    let resolver = SrcResolver::new(&plan.src, snapshot_device);
     let now = || chrono::Utc::now().to_rfc3339();
     let emit = |stage: &str, pct: u8, msg: &str| {
         on_progress(ProgressEvent::new(&plan.task_id, stage, pct, msg));
@@ -598,7 +594,7 @@ pub fn restore(
     restore_with_snapshot(ops, store, journal, history, mig, on_progress, cancel, None)
 }
 
-/// 带 VSS 快照的还原。`snapshot` 非空时读 target 走卷影副本。
+/// 带 VSS 快照的还原。`snapshot_device` 非空时读 target 走卷影副本。
 pub fn restore_with_snapshot(
     ops: &dyn FileOps,
     store: &Store,
@@ -607,7 +603,7 @@ pub fn restore_with_snapshot(
     mig: &Migration,
     on_progress: &dyn Fn(ProgressEvent),
     cancel: &AtomicBool,
-    snapshot: Option<SnapshotGuard>,
+    snapshot_device: Option<&str>,
 ) -> Result<OperationOutcome, (AppError, OperationOutcome)> {
     use crate::error::AppError;
     let now = || chrono::Utc::now().to_rfc3339();
@@ -619,8 +615,7 @@ pub fn restore_with_snapshot(
     let target: std::path::PathBuf = mig.target.clone().into();
     let restore_tmp = src.with_extension(format!("dayu-restore-{}", mig.id));
     // 读 target 解析器：VSS 走快照设备路径，非 VSS 走原路径。
-    let device = snapshot.as_ref().map(|g| g.device_path());
-    let resolver = SrcResolver::new(&target, device);
+    let resolver = SrcResolver::new(&target, snapshot_device);
 
     // source_changed：删 junction 之前为 false；删 junction 之后为 true（src 不再是 junction）。
     // 删 junction 后改名失败时重建 junction：仍然报告 true（删-重建过程 src 曾不是 junction）。
@@ -1767,9 +1762,9 @@ mod tests {
 
     // ===== VSS 模式下读源走快照、写源走原路径的集成断言 =====
     //
-    // 用 MockOps 记录实参：migrate_with_snapshot 传入一个“伪快照”——但 SnapshotGuard
-    // 无法在无 COM 环境下构造。因此改用 SrcResolver 的纯逻辑 + migrate(None) 的既有断言
-    // 覆盖非 VSS 路径；VSS 真实路径分流由 vss.rs 手动门控测试验证。
+    // 用 MockOps 记录实参：`migrate_with_snapshot` 现接收 `Option<&str>` 设备路径，
+    // 无需在无 COM 环境下构造 SnapshotGuard；`SrcResolver` 的映射逻辑由上面的纯逻辑
+    // 测试覆盖，本处保留非 VSS 路径断言；VSS 真实路径分流由 vss.rs 手动门控测试验证。
     // 此处补充：非 VSS 模式下 copy_tree 首参为 plan.src、rename 源改名首参为 plan.src。
 
     #[test]
