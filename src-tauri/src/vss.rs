@@ -207,7 +207,7 @@ mod imp {
         // HRESULT_FROM_WIN32(ERROR_ACCESS_DENIED) = 0x80070005
         if code == 0x8007_0005 {
             return AppError::Conflict(format!(
-                "VSS 操作「{op}」被拒绝访问：需要管理员权限，请以管理员身份重新启动本程序"
+                "VSS 操作「{op}」被拒绝访问：需要管理员权限授权"
             ));
         }
         AppError::Vss(format!("VSS 操作「{op}」失败: 0x{code:08X}"))

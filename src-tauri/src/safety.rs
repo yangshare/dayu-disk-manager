@@ -234,10 +234,9 @@ pub fn precheck(
     }
 
     let ok = blockers.is_empty();
-    // VSS 需要管理员权限：CoCreateInstance(VSSCoordinator) 仅在提升进程可用。
-    // 不在此真正 CoCreate（避免阻塞主线程 / 留 COM 副作用），只判断权限。
+    // VSS 快照可由隐藏提权 helper 创建（主进程无需管理员权限），Windows 上始终可用。
     #[cfg(windows)]
-    let vss_available = crate::win32::is_elevated_current();
+    let vss_available = true;
     #[cfg(not(windows))]
     let vss_available = false;
     PrecheckReport {
@@ -324,6 +323,28 @@ mod tests {
             &probe,
         );
         assert!(report.ok, "blockers: {:?}", report.blockers);
+    }
+
+    #[test]
+    fn precheck_reports_vss_available_by_platform() {
+        let probe = Mock {
+            free: 10_000_000_000,
+            ntfs: true,
+            serial: "DDDD".into(),
+            locked: None,
+            running: vec![],
+        };
+        let report = precheck(
+            Path::new("C:/Users/x/Data"),
+            &cfg_repo("D:/Migrated"),
+            &[],
+            1_000_000_000,
+            &probe,
+        );
+        #[cfg(windows)]
+        assert!(report.vss_available, "Windows 上 VSS 始终可由 helper 创建");
+        #[cfg(not(windows))]
+        assert!(!report.vss_available);
     }
 
     fn atomic_root_preset(root: &str) -> Preset {
