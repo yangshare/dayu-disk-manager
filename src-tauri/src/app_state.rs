@@ -31,8 +31,6 @@ pub struct AppState {
     pub current_scan: Arc<RwLock<Option<Arc<TreeStore>>>>,
     /// 扫描引擎（生产 RealScanEngine，测试可注入 MockScanEngine）
     pub scan_engine: Arc<dyn ScanEngine>,
-    /// 启动时的一次性提权扫描意图：None=未取过、Some(true)=提权启动应自动扫描、Some(false)=非提权或已取过
-    pub startup_scan_intent: Arc<Mutex<Option<bool>>>,
     /// MFT 隐藏提权 helper 会话管理（未提权主进程专用）
     pub helper_manager: Arc<crate::helper::HelperManager>,
 }

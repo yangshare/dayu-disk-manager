@@ -27,11 +27,6 @@ use tauri::Manager;
 use tauri_plugin_log::{RotationStrategy, Target, TargetKind, TimezoneStrategy};
 use tauri_plugin_window_state::{AppHandleExt, StateFlags};
 
-/// 纯函数：判断启动参数是否包含 --elevated-scan 意图。
-pub fn is_elevated_scan_start(args: &[impl AsRef<str>]) -> bool {
-    args.iter().any(|a| a.as_ref() == "--elevated-scan")
-}
-
 fn report_pending_recovery(journal: &journal::Journal, report: impl FnOnce(usize)) {
     if let Ok(pending) = journal.recover_pending() {
         if !pending.is_empty() {
@@ -52,9 +47,6 @@ pub fn run() {
         history::History::new(data_dir.join("history.jsonl")).expect("无法初始化 history");
     let recovery_journal = journal.clone();
 
-    let is_elevated_scan = is_elevated_scan_start(&std::env::args().collect::<Vec<_>>());
-    let startup_scan_intent = Arc::new(Mutex::new(Some(is_elevated_scan)));
-
     let state = AppState {
         store,
         journal,
@@ -63,13 +55,12 @@ pub fn run() {
         scan_cancel_token: Arc::new(Mutex::new(None)),
         current_scan: Arc::new(RwLock::new(None)),
         scan_engine: Arc::new(RealScanEngine),
-        startup_scan_intent,
         helper_manager: Arc::new(crate::helper::HelperManager::production()),
     };
 
     tauri::Builder::default()
         .manage(state)
-        // 提权重启会关闭旧窗口并启动新进程；持久化窗口尺寸/最大化状态，让新进程恢复原样。
+        // 持久化窗口尺寸/最大化状态，下次启动时恢复。
         .plugin(tauri_plugin_window_state::Builder::default().build())
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { .. } = event {
@@ -120,8 +111,6 @@ pub fn run() {
             commands::save_config,
             commands::export_history,
             commands::get_recovery_advice,
-            commands::restart_elevated,
-            commands::take_startup_scan_intent,
         ])
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_dialog::init())
@@ -133,28 +122,6 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn parse_elevated_scan_flag_present() {
-        assert!(is_elevated_scan_start(&[
-            "dayu".to_string(),
-            "--elevated-scan".to_string()
-        ]));
-    }
-
-    #[test]
-    fn parse_elevated_scan_flag_absent() {
-        assert!(!is_elevated_scan_start(&["dayu".to_string()]));
-    }
-
-    #[test]
-    fn parse_elevated_scan_flag_mixed() {
-        assert!(is_elevated_scan_start(&[
-            "dayu".to_string(),
-            "--other".to_string(),
-            "--elevated-scan".to_string()
-        ]));
-    }
 
     #[test]
     fn reports_pending_recovery_once_with_pending_count() {

@@ -5,12 +5,10 @@ use crate::migrator::{self, MigratePlan};
 use crate::models::*;
 use crate::safety::{managed_root_conflict, migration_conflict, precheck, Win32Probe};
 use crate::scanner::{self, ScanDriveError, TreeStore};
-use crate::win32::{ElevationOutcome, VolumeError};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, State};
-use tauri_plugin_window_state::{AppHandleExt, StateFlags};
 
 /// VSS 降级提示文案：UAC 被取消或本次运行已拒绝授权时随 `dayu://vss-degraded` 发送。
 const VSS_DEGRADED_REASON: &str =
@@ -926,48 +924,6 @@ pub fn get_recovery_advice(state: State<AppState>) -> AppResult<Vec<(String, Str
 }
 
 #[tauri::command]
-pub async fn restart_elevated(app: AppHandle, _state: State<'_, AppState>) -> AppResult<bool> {
-    // 新进程启动时会读取窗口状态文件；必须在启动提权实例前落盘，否则恢复的是上一次的状态。
-    if let Err(e) = app.save_window_state(StateFlags::all()) {
-        log::warn!("提权重启前保存窗口状态失败: {e}");
-    }
-    restart_elevated_impl(crate::win32::request_elevation).await
-}
-
-async fn restart_elevated_impl(
-    elevation_fn: impl Fn(&str) -> Result<ElevationOutcome, VolumeError> + Send + 'static,
-) -> AppResult<bool> {
-    let outcome = tauri::async_runtime::spawn_blocking(move || elevation_fn("--elevated-scan"))
-        .await
-        .map_err(|e| {
-            log::error!("提权任务失败: {e}");
-            AppError::Store(format!("提权任务失败: {e}"))
-        })?
-        .map_err(|e| AppError::Win32(e.to_string()))?;
-
-    match outcome {
-        ElevationOutcome::Launched => Ok(true),
-        ElevationOutcome::Cancelled => Err(AppError::Win32("用户取消 UAC 提权".into())),
-        ElevationOutcome::Failed { code } => {
-            Err(AppError::Win32(format!("UAC 提权启动失败，code={code}")))
-        }
-    }
-    // 关键：后端任何分支都不退出当前进程。"成功后关闭旧窗口"由前端 T11 处理。
-}
-
-#[tauri::command]
-pub async fn take_startup_scan_intent(state: State<'_, AppState>) -> AppResult<bool> {
-    take_startup_scan_intent_impl(&state)
-}
-
-fn take_startup_scan_intent_impl(state: &AppState) -> AppResult<bool> {
-    let mut guard = state.startup_scan_intent.lock().unwrap();
-    let intent = guard.unwrap_or(false);
-    *guard = Some(false);
-    Ok(intent)
-}
-
-#[tauri::command]
 pub fn open_directory(path: String) -> AppResult<()> {
     crate::win32::open_directory(Path::new(&path))
 }
@@ -1080,7 +1036,6 @@ mod tests {
             scan_cancel_token: Arc::new(Mutex::new(None)),
             current_scan: Arc::new(RwLock::new(None)),
             scan_engine: engine,
-            startup_scan_intent: Arc::new(Mutex::new(Some(false))),
             helper_manager: Arc::new(crate::helper::HelperManager::with_launcher(
                 Arc::new(crate::helper::Win32HelperLauncher),
                 Arc::new(|| true),
@@ -1498,70 +1453,6 @@ mod tests {
         let _ = list_recommended_impl(&state, "sample").unwrap();
 
         assert!(state.scan_cancel_token.try_lock().is_ok());
-    }
-
-    fn temp_app_state_with_intent(intent: Option<bool>) -> AppState {
-        let state = temp_app_state(Arc::new(MockScanEngine::needs_elevation()));
-        *state.startup_scan_intent.lock().unwrap() = intent;
-        state
-    }
-
-    #[test]
-    fn take_startup_scan_intent_one_shot_true() {
-        let state = temp_app_state_with_intent(Some(true));
-        assert!(take_startup_scan_intent_impl(&state).unwrap());
-        assert!(!take_startup_scan_intent_impl(&state).unwrap());
-        assert!(!take_startup_scan_intent_impl(&state).unwrap());
-    }
-
-    #[test]
-    fn take_startup_scan_intent_false_on_normal_start() {
-        let state = temp_app_state_with_intent(Some(false));
-        assert!(!take_startup_scan_intent_impl(&state).unwrap());
-    }
-
-    #[test]
-    fn take_startup_scan_intent_false_when_none() {
-        let state = temp_app_state_with_intent(None);
-        assert!(!take_startup_scan_intent_impl(&state).unwrap());
-    }
-
-    #[test]
-    fn restart_elevated_returns_true_on_launched() {
-        let result = tauri::async_runtime::block_on(restart_elevated_impl(|_| {
-            Ok(ElevationOutcome::Launched)
-        }));
-        assert!(result.unwrap());
-    }
-
-    #[test]
-    fn restart_elevated_returns_err_on_cancelled() {
-        let result = tauri::async_runtime::block_on(restart_elevated_impl(|_| {
-            Ok(ElevationOutcome::Cancelled)
-        }));
-        let err = result.unwrap_err().to_string();
-        assert!(err.contains("取消"), "错误信息应提示取消: {}", err);
-    }
-
-    #[test]
-    fn restart_elevated_returns_err_on_failed() {
-        let result = tauri::async_runtime::block_on(restart_elevated_impl(|_| {
-            Ok(ElevationOutcome::Failed { code: 5 })
-        }));
-        let err = result.unwrap_err().to_string();
-        assert!(err.contains("code=5"), "错误信息应包含 code: {}", err);
-    }
-
-    #[test]
-    fn restart_elevated_never_exits_process() {
-        let called = Arc::new(AtomicBool::new(false));
-        let c = called.clone();
-        let result = tauri::async_runtime::block_on(restart_elevated_impl(move |_| {
-            c.store(true, Ordering::SeqCst);
-            Ok(ElevationOutcome::Launched)
-        }));
-        assert!(called.load(Ordering::SeqCst), "mock 应被调用");
-        assert!(result.unwrap(), "函数应正常返回而非退出进程");
     }
 
     #[test]
@@ -2258,7 +2149,6 @@ mod helper_dispatch_tests {
             scan_cancel_token: Arc::new(Mutex::new(None)),
             current_scan: Arc::new(RwLock::new(None)),
             scan_engine: engine,
-            startup_scan_intent: Arc::new(Mutex::new(Some(false))),
             helper_manager,
         }
     }

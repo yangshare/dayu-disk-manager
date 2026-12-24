@@ -295,30 +295,6 @@ impl std::fmt::Display for VolumeError {
 
 impl std::error::Error for VolumeError {}
 
-/// UAC 提权启动结果。
-///
-/// 三分支明确区分：成功启动新提权进程、用户取消、启动失败。
-/// 失败分支保留 ShellExecuteW 返回的原始数值 code，便于上层记录与排错。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ElevationOutcome {
-    /// 已以 `runas` 启动新进程（ShellExecuteW 返回值 > 32）。
-    Launched,
-    /// 用户在 UAC 对话框选择取消（返回值 == ERROR_CANCELLED / 1223）。
-    Cancelled,
-    /// 启动失败，code 为 ShellExecuteW 返回值（<= 32 且非 1223）。
-    Failed { code: u32 },
-}
-
-impl std::fmt::Display for ElevationOutcome {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            ElevationOutcome::Launched => f.write_str("已启动提权进程"),
-            ElevationOutcome::Cancelled => f.write_str("用户取消 UAC 提权"),
-            ElevationOutcome::Failed { code } => write!(f, "UAC 提权启动失败，code={code}"),
-        }
-    }
-}
-
 /// 单条 MFT 记录的字节视图（`file_reference` 取低 48 位记录号语义，
 /// `bytes` 为 `FileRecordBuffer` 的实际有效字节）。
 #[derive(Debug, Clone)]
@@ -1021,65 +997,6 @@ pub fn read_volume_bytes_at(
     })
 }
 
-// ===== UAC 提权封装 =====
-
-/// 把 `ShellExecuteW` 的 HINSTANCE 返回值分类为三分支结果。
-///
-/// 纯函数，无 Win32 调用，可单测。
-pub fn classify_shell_result(hinst: isize) -> ElevationOutcome {
-    use windows::Win32::Foundation::ERROR_CANCELLED;
-    // ERROR_CANCELLED(1223) 本身是 >32 的数值，但语义上属于用户取消，必须优先判断。
-    if hinst == ERROR_CANCELLED.0 as isize {
-        ElevationOutcome::Cancelled
-    } else if hinst > 32 {
-        ElevationOutcome::Launched
-    } else {
-        ElevationOutcome::Failed { code: hinst as u32 }
-    }
-}
-
-/// 以管理员权限重新启动当前可执行文件。
-///
-/// - exe 路径取自 `std::env::current_exe()`，用 `OsStrExt::encode_wide` 编码为宽字符，不以
-///   `to_string_lossy()` 中转，避免非 UTF-8 路径字节丢失。
-/// - 使用 `ShellExecuteW` + `runas` verb；不主动退出旧实例。
-/// - 返回 `ElevationOutcome` 三分支：成功启动 / 用户取消 / 启动失败。
-#[cfg(windows)]
-pub fn request_elevation(params: &str) -> Result<ElevationOutcome, VolumeError> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows::core::PCWSTR;
-    use windows::Win32::UI::Shell::ShellExecuteW;
-    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-
-    let exe = std::env::current_exe().map_err(|e| VolumeError::Io {
-        code: e.raw_os_error().map(|c| c as u32).unwrap_or(u32::MAX),
-        operation: "request_elevation/current_exe",
-    })?;
-    let exe_wide: Vec<u16> = exe
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    let verb = to_wide("runas");
-    let params_wide: Vec<u16> = to_wide(params)
-        .into_iter()
-        .chain(std::iter::once(0))
-        .collect();
-
-    let hinst = unsafe {
-        ShellExecuteW(
-            None,
-            PCWSTR(verb.as_ptr()),
-            PCWSTR(exe_wide.as_ptr()),
-            PCWSTR(params_wide.as_ptr()),
-            None,
-            SW_SHOWNORMAL,
-        )
-    };
-
-    Ok(classify_shell_result(hinst.0 as isize))
-}
-
 /// 校验待打开目录路径：非空、无 NUL、绝对路径、存在且是目录。
 pub fn validate_open_directory_path(path: &Path) -> AppResult<()> {
     let text = path.to_string_lossy();
@@ -1174,14 +1091,6 @@ pub fn read_mft_record(
     Err(VolumeError::Io {
         code: u32::MAX,
         operation: "read_mft_record/not_windows",
-    })
-}
-
-#[cfg(not(windows))]
-pub fn request_elevation(_params: &str) -> Result<ElevationOutcome, VolumeError> {
-    Err(VolumeError::Io {
-        code: u32::MAX,
-        operation: "request_elevation/not_windows",
     })
 }
 
@@ -1905,34 +1814,6 @@ mod tests {
         assert_eq!(result.unwrap_err(), VolumeError::InvalidVolumeData);
     }
 
-    /// T1：classify_shell_result 纯函数映射测试。
-    #[test]
-    fn classify_shell_result_success() {
-        assert_eq!(classify_shell_result(33), ElevationOutcome::Launched);
-        assert_eq!(classify_shell_result(100), ElevationOutcome::Launched);
-    }
-
-    #[test]
-    fn classify_shell_result_cancelled() {
-        assert_eq!(classify_shell_result(1223), ElevationOutcome::Cancelled);
-    }
-
-    #[test]
-    fn classify_shell_result_failed() {
-        assert_eq!(
-            classify_shell_result(0),
-            ElevationOutcome::Failed { code: 0 }
-        );
-        assert_eq!(
-            classify_shell_result(2),
-            ElevationOutcome::Failed { code: 2 }
-        );
-        assert_eq!(
-            classify_shell_result(31),
-            ElevationOutcome::Failed { code: 31 }
-        );
-    }
-
     /// open_directory 返回值分类：>32 成功，否则失败并保留 code。
     #[test]
     fn classify_open_directory_result_boundaries() {
@@ -1961,21 +1842,5 @@ mod tests {
         assert!(validate_open_directory_path(Path::new("C:\\bad\0dir")).is_err());
         assert!(validate_open_directory_path(&file).is_err());
         assert!(validate_open_directory_path(&dir.path().join("missing")).is_err());
-    }
-
-    /// T1：request_elevation 真实 Win32 调用手动 gate 测试。
-    ///
-    /// 普通 `cargo test` 跳过；设置 DAYU_MANUAL_ELEVATION_TEST=1 才会实际尝试提权。
-    /// 测试只确认函数可调用并返回三分支之一，不作成功断言。
-    #[cfg(windows)]
-    #[test]
-    fn request_elevation_manual_gate() {
-        if std::env::var("DAYU_MANUAL_ELEVATION_TEST").unwrap_or_default() != "1" {
-            eprintln!("跳过 request_elevation 手动测试；设置 DAYU_MANUAL_ELEVATION_TEST=1 以启用");
-            return;
-        }
-        let outcome = request_elevation("--elevated-scan")
-            .expect("request_elevation 在 current_exe 失败时不应 panic");
-        println!("request_elevation outcome: {}", outcome);
     }
 }
