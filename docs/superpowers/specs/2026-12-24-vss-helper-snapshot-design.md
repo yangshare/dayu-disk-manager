@@ -408,8 +408,9 @@ pub struct VssDegradedEvent {
    - 迁移局部补丁测试（既有 `patch_current_scan_*`）保持全绿。
 6. **真实二进制跨进程集成测试（`src-tauri/tests/mft_helper_process.rs`）**：
    - 测试进程自身当前是管理员（开发机环境）时用真实 `--mft-helper` 二进制子进程：发 `CreateSnapshot { volume_root: "C:\\" }` 拿 `SnapshotReady.device_path` → 用 `shadow_path` 拼一个已知存在的系统文件（如 `C:\Windows\notepad.exe` 或系统目录）断言主测试进程能 `read_dir`/`metadata` 读到 → 发 `ReleaseSnapshot` 收 `SnapshotReleased` → 断言释放后该 `device_path` 路径不再存在（快照已删除）；
-   - 再起一次快照但不发 `ReleaseSnapshot`，直接强杀 helper 子进程（`child.kill()`）→ 等待最多 10 秒断言 Windows VSS 服务自动回收该快照（`device_path` 不可再访问）。
-   - 若 CI 非管理员环境运行，检测 `is_elevated_current()` 为 false 时打印跳过说明并直接 return（与仓库现有手动 gate 惯例一致，保持跨环境可跑）。
+   - 再起一次快照但不发 `ReleaseSnapshot`，直接强杀 helper 子进程（`child.kill()`）→ 等待 Windows VSS 服务自动回收该快照（`device_path` 不可再访问）。
+   - **平台实测修正（2026-12-24）**：显式 `ReleaseSnapshot` 在秒级完成（10s 上限充足）；但 `child.kill()` 强杀后，Windows VSS 会把未正常 `Release` 的非持久快照置为 `Auto recovered`，**约 5.5～6.5 分钟后**才由 VSS 服务异步清除（非持久快照崩溃恢复宽限期，应用层无法在强杀后加速），因此强杀回收段的 `wait_until` 上限定为 **480 秒**而非 10 秒。
+   - **默认手动门控**：真实快照会占用卷影存储配额（配额接近上限时 Volsnap 事件 95 会按最旧优先驱逐既有持久还原点），且强杀回收段耗时约 6 分钟，故与 `vss.rs` 现有 `vss_snapshot_lifecycle_manual_gate` 一致采用 `DAYU_MANUAL_VSS_TEST=1` 门控：未设置时打印跳过说明直接 return；设置后仍需 `is_elevated_current()` 为 true（否则打印跳过说明并 return）。该测试不破坏常规 `cargo test` 的速度与无副作用性。
 7. **前端 Vitest**：
    - `src/stores/migrate.test.ts`：
      - 收到 `onVssDegraded` 回调事件时，`enableVss` 变 `false`、`vssNotice` 有文案，但 `report`、`precheck` 结果不清空；随后 `startMigrate` 成功时 `result.message` 包含“未使用 VSS 快照”；

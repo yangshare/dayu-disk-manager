@@ -3153,6 +3153,12 @@ fn wait_until(timeout: Duration, mut cond: impl FnMut() -> bool) {
 
 #[test]
 fn real_helper_creates_and_releases_vss_snapshot() {
+    // 手动门控（用户确认）：真实快照占用卷影配额（Volsnap 可能驱逐既有持久还原点），
+    // 且强杀回收段实测需等 Windows VSS 约 6 分钟清理 "Auto recovered" 快照。
+    if std::env::var("DAYU_MANUAL_VSS_TEST").ok().as_deref() != Some("1") {
+        eprintln!("[skip] 设置 DAYU_MANUAL_VSS_TEST=1 并以管理员运行以启用真实 VSS 集成测试");
+        return;
+    }
     if !dayu_disk_manager_lib::win32::is_elevated_current() {
         eprintln!("[skip] 非管理员环境跳过真实 VSS helper 集成测试");
         return;
@@ -3224,15 +3230,17 @@ fn real_helper_creates_and_releases_vss_snapshot() {
     assert!(mapped2.exists(), "第二个快照应可访问");
     child.kill().expect("强杀 helper 进程失败");
     let _ = child.wait();
-    wait_until(Duration::from_secs(10), || !mapped2.exists());
+    // 实测 Windows 11 VSS：强杀后快照先进入 "Auto recovered"，约 5~6 分钟后由 VSS 服务异步回收。
+    wait_until(Duration::from_secs(480), || !mapped2.exists());
 }
 ```
 
 - [ ] **步骤 2：运行集成测试**
 
-运行：`cargo test --manifest-path src-tauri/Cargo.toml --test mft_helper_process real_helper_creates_and_releases_vss_snapshot -- --nocapture`
+运行（默认门控路径，快速验证跳过逻辑）：`cargo test --manifest-path src-tauri/Cargo.toml --test mft_helper_process real_helper_creates_and_releases_vss_snapshot -- --nocapture`
+预期：打印 `[skip]` 后直接 PASS。
 
-预期：开发机为管理员时 PASS（真实创建/读取/释放快照，并验证强杀后自动回收）；非管理员环境打印 `[skip]` 后 PASS（直接 return）。
+可选完整真实 VSS 路径（需用户手动授权、管理员环境，耗时约 6 分钟且占用卷影配额）：`$env:DAYU_MANUAL_VSS_TEST=1; cargo test --manifest-path src-tauri/Cargo.toml --test mft_helper_process real_helper_creates_and_releases_vss_snapshot -- --nocapture`
 
 - [ ] **步骤 3：全量回归**
 

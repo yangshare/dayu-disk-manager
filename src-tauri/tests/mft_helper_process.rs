@@ -246,6 +246,13 @@ fn wait_until(timeout: Duration, mut cond: impl FnMut() -> bool) {
 
 #[test]
 fn real_helper_creates_and_releases_vss_snapshot() {
+    // 手动门控：真实创建/删除快照会占用卷影存储配额（配额紧张时 Volsnap 会按最旧优先
+    // 驱逐既有持久还原点），且强杀回收段需等 VSS 服务约 6 分钟清理 "Auto recovered"
+    // 非持久快照。默认跳过，设 DAYU_MANUAL_VSS_TEST=1 并以管理员运行时启用。
+    if std::env::var("DAYU_MANUAL_VSS_TEST").ok().as_deref() != Some("1") {
+        eprintln!("[skip] 设置 DAYU_MANUAL_VSS_TEST=1 并以管理员运行以启用真实 VSS 集成测试");
+        return;
+    }
     if !dayu_disk_manager_lib::win32::is_elevated_current() {
         eprintln!("[skip] 非管理员环境跳过真实 VSS helper 集成测试");
         return;
