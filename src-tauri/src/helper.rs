@@ -1015,6 +1015,21 @@ impl std::fmt::Display for HelperCallError {
     }
 }
 
+/// 主进程向 helper 请求 VSS 快照的错误。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HelperVssError {
+    Cancelled,
+    Disconnected,
+    Failed(String),
+}
+
+/// 远端 helper 已创建的快照：释放需要同一连接的 `session_id`。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteSnapshot {
+    pub session_id: u64,
+    pub device_path: String,
+}
+
 /// 主进程侧握手：读 Hello(token) -> 校验相等 -> 写 Welcome -> 读 Ready。
 pub fn complete_host_handshake(
     stream: &mut TcpStream,
@@ -1095,6 +1110,8 @@ pub struct HelperConnection {
     writer: Mutex<TcpStream>,
     next_request_id: AtomicU64,
     pending: Mutex<HashMap<u64, mpsc::Sender<HelperToHost>>>,
+    next_vss_session_id: AtomicU64,
+    pending_snapshots: Mutex<HashMap<u64, mpsc::Sender<HelperToHost>>>,
     in_flight: AtomicUsize,
     closed: AtomicBool,
     cancel_grace: Duration,
@@ -1122,6 +1139,8 @@ impl HelperConnection {
             writer: Mutex::new(stream),
             next_request_id: AtomicU64::new(1),
             pending: Mutex::new(HashMap::new()),
+            next_vss_session_id: AtomicU64::new(1),
+            pending_snapshots: Mutex::new(HashMap::new()),
             in_flight: AtomicUsize::new(0),
             closed: AtomicBool::new(false),
             cancel_grace,
@@ -1229,15 +1248,61 @@ impl HelperConnection {
                 }
             }
             HelperToHost::Pong | HelperToHost::Hello { .. } | HelperToHost::Ready => {}
-            HelperToHost::SnapshotReady { .. }
-            | HelperToHost::SnapshotFailed { .. }
-            | HelperToHost::SnapshotReleased { .. } => {}
+            HelperToHost::SnapshotReady {
+                session_id,
+                device_path,
+            } => {
+                let tx = self
+                    .pending_snapshots
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&session_id)
+                    .cloned();
+                if let Some(tx) = tx {
+                    let _ = tx.send(HelperToHost::SnapshotReady {
+                        session_id,
+                        device_path,
+                    });
+                }
+            }
+            HelperToHost::SnapshotFailed {
+                session_id,
+                message,
+            } => {
+                let tx = self
+                    .pending_snapshots
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&session_id)
+                    .cloned();
+                if let Some(tx) = tx {
+                    let _ = tx.send(HelperToHost::SnapshotFailed {
+                        session_id,
+                        message,
+                    });
+                }
+            }
+            HelperToHost::SnapshotReleased { session_id } => {
+                let tx = self
+                    .pending_snapshots
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&session_id)
+                    .cloned();
+                if let Some(tx) = tx {
+                    let _ = tx.send(HelperToHost::SnapshotReleased { session_id });
+                }
+            }
         }
     }
 
     fn handle_transport_dead(&self) {
         self.closed.store(true, Ordering::Relaxed);
         self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.pending_snapshots
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
@@ -1348,6 +1413,125 @@ impl HelperConnection {
         self.take_pending(request_id);
         self.disconnect();
         Err(HelperCallError::CancelledByUser)
+    }
+
+    fn remove_pending_snapshot(&self, session_id: u64) {
+        self.pending_snapshots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&session_id);
+    }
+
+    /// 请求 helper 创建卷根快照。成功返回 `session_id` 与设备路径；
+    /// 返回前一定已从 `pending_snapshots` 移除本次注册的 sender。
+    pub fn create_snapshot_remote(
+        &self,
+        volume_root: &str,
+        cancel: &Arc<AtomicBool>,
+        timeout: Duration,
+    ) -> Result<RemoteSnapshot, HelperVssError> {
+        if self.is_closed() {
+            return Err(HelperVssError::Disconnected);
+        }
+        let session_id = self.next_vss_session_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = mpsc::channel::<HelperToHost>();
+        self.pending_snapshots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(session_id, tx);
+        if self
+            .send_host_msg(&HostToHelper::CreateSnapshot {
+                session_id,
+                volume_root: volume_root.to_string(),
+            })
+            .is_err()
+        {
+            self.remove_pending_snapshot(session_id);
+            self.handle_transport_dead();
+            return Err(HelperVssError::Disconnected);
+        }
+
+        let deadline = Instant::now() + timeout;
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                self.remove_pending_snapshot(session_id);
+                self.release_snapshot_remote(session_id, Duration::from_secs(1));
+                return Err(HelperVssError::Cancelled);
+            }
+            if self.is_closed() {
+                self.remove_pending_snapshot(session_id);
+                return Err(HelperVssError::Disconnected);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                self.remove_pending_snapshot(session_id);
+                self.release_snapshot_remote(session_id, Duration::from_secs(1));
+                self.disconnect();
+                return Err(HelperVssError::Disconnected);
+            }
+            let wait = (deadline - now).min(Duration::from_millis(200));
+            match rx.recv_timeout(wait) {
+                Ok(HelperToHost::SnapshotReady { device_path, .. }) => {
+                    self.remove_pending_snapshot(session_id);
+                    return Ok(RemoteSnapshot {
+                        session_id,
+                        device_path,
+                    });
+                }
+                Ok(HelperToHost::SnapshotFailed { message, .. }) => {
+                    self.remove_pending_snapshot(session_id);
+                    return Err(HelperVssError::Failed(message));
+                }
+                Ok(_) => continue,
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => {
+                    self.remove_pending_snapshot(session_id);
+                    self.handle_transport_dead();
+                    return Err(HelperVssError::Disconnected);
+                }
+            }
+        }
+    }
+
+    /// 请求 helper 释放快照并最多等 `grace` 收 `SnapshotReleased`。
+    /// 先注册 sender 再发请求，保证极快到达的确认不会漏收；幂等，重复调用安全。
+    pub fn release_snapshot_remote(&self, session_id: u64, grace: Duration) {
+        if self.is_closed() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel::<HelperToHost>();
+        self.pending_snapshots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(session_id, tx);
+        if self
+            .send_host_msg(&HostToHelper::ReleaseSnapshot { session_id })
+            .is_err()
+        {
+            self.remove_pending_snapshot(session_id);
+            self.handle_transport_dead();
+            return;
+        }
+        let deadline = Instant::now() + grace;
+        let mut confirmed = false;
+        while Instant::now() < deadline {
+            let wait = deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(100));
+            match rx.recv_timeout(wait) {
+                Ok(HelperToHost::SnapshotReleased { .. }) => {
+                    confirmed = true;
+                    break;
+                }
+                Ok(_) => continue,
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        if !confirmed {
+            log::debug!("[dayu] 等待 helper 确认释放快照超时（session_id={session_id}）");
+        }
+        self.remove_pending_snapshot(session_id);
     }
 }
 
@@ -3323,5 +3507,119 @@ mod vss_tests {
         ));
         let exit = h.handle.join().unwrap();
         assert_eq!(exit, HelperLoopExit::IdleTimeout);
+    }
+}
+
+#[cfg(test)]
+mod vss_connection_tests {
+    use super::*;
+    use crate::helper::test_support::MockVssProvider;
+    use std::net::TcpListener;
+
+    const DEVICE: &str = r"\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy11";
+
+    struct UnusedScanner;
+
+    impl HelperScanner for UnusedScanner {
+        fn run_mft(
+            &self,
+            _cfg: Config,
+            _migrations: Vec<Migration>,
+            _excluded_paths: Vec<String>,
+            _cancel: Arc<AtomicBool>,
+            _on_progress: Arc<dyn Fn(ScanProgressEvent) + Send + Sync>,
+        ) -> Result<(TreeStore, ScanDiagnostics), ScanDriveError> {
+            panic!("远端快照测试不应调用扫描器");
+        }
+    }
+
+    fn connect_vss_pair(
+        provider: Arc<dyn VssSnapshotProvider>,
+        max_hold: Duration,
+    ) -> (Arc<HelperConnection>, thread::JoinHandle<HelperLoopExit>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server_handle = thread::spawn(move || {
+            let client_side = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            run_helper_loop_inner(
+                client_side,
+                "vss-conn-tok".to_string(),
+                Arc::new(UnusedScanner),
+                0,
+                Duration::from_secs(30),
+                Duration::from_secs(3),
+                provider,
+                max_hold,
+            )
+        });
+        let (mut host_stream, _) = listener.accept().unwrap();
+        drop(listener);
+        host_stream.set_nodelay(true).unwrap();
+        complete_host_handshake(&mut host_stream, "vss-conn-tok", Duration::from_secs(3)).unwrap();
+        let conn = HelperConnection::from_authenticated_stream_with_grace(
+            host_stream,
+            None,
+            Duration::from_secs(5),
+        );
+        (conn, server_handle)
+    }
+
+    #[test]
+    fn remote_snapshot_create_and_release_roundtrip() {
+        let provider = Arc::new(MockVssProvider::ok(DEVICE));
+        let (conn, server) = connect_vss_pair(provider.clone(), Duration::from_secs(10));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let remote = conn
+            .create_snapshot_remote(r"C:\", &cancel, Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(remote.session_id, 1);
+        assert_eq!(remote.device_path, DEVICE);
+        conn.release_snapshot_remote(remote.session_id, Duration::from_secs(3));
+        assert_eq!(provider.drop_count(), 1);
+
+        let start = Instant::now();
+        conn.release_snapshot_remote(remote.session_id, Duration::from_millis(100));
+        assert!(start.elapsed() < Duration::from_secs(1), "重复释放应幂等且不阻塞");
+
+        conn.shutdown();
+        let _ = server.join().unwrap();
+    }
+
+    #[test]
+    fn remote_snapshot_failed_maps_to_error() {
+        let provider = Arc::new(MockVssProvider::failing("VSS 服务不可用"));
+        let (conn, server) = connect_vss_pair(provider, Duration::from_secs(10));
+        let err = conn
+            .create_snapshot_remote(r"C:\", &Arc::new(AtomicBool::new(false)), Duration::from_secs(5))
+            .unwrap_err();
+        assert_eq!(err, HelperVssError::Failed("VSS 服务不可用".to_string()));
+        conn.shutdown();
+        let _ = server.join().unwrap();
+    }
+
+    #[test]
+    fn remote_snapshot_cancel_sends_release_and_returns_cancelled() {
+        let provider = Arc::new(MockVssProvider {
+            create_delay: Duration::from_millis(400),
+            ..MockVssProvider::ok(DEVICE)
+        });
+        let (conn, server) = connect_vss_pair(provider.clone(), Duration::from_secs(10));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let c2 = cancel.clone();
+        let conn2 = conn.clone();
+        let handle = thread::spawn(move || {
+            conn2.create_snapshot_remote(r"C:\", &c2, Duration::from_secs(5))
+        });
+        thread::sleep(Duration::from_millis(100));
+        cancel.store(true, Ordering::Relaxed);
+        let res = handle.join().unwrap();
+        assert_eq!(res, Err(HelperVssError::Cancelled));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && provider.drop_count() == 0 {
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(provider.drop_count(), 1, "取消后 helper 必须收到 ReleaseSnapshot 并释放快照");
+        conn.shutdown();
+        let _ = server.join().unwrap();
     }
 }
