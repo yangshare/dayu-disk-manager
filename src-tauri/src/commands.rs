@@ -653,6 +653,7 @@ pub async fn start_migrate(
         // 与 migrate_with_snapshot 在同一线程完成、同线程 drop。
         let snapshot =
             build_vss_snapshot(plan.enable_vss, &plan.src, &plan.task_id, &on_progress)?;
+        let snapshot_device = snapshot.as_ref().map(|g| g.device_path());
         migrator::migrate_with_snapshot(
             &RealFileOps,
             &store,
@@ -661,7 +662,7 @@ pub async fn start_migrate(
             &plan,
             &on_progress,
             &task_cancel,
-            snapshot,
+            snapshot_device,
         )
     })
     .await
@@ -798,6 +799,7 @@ pub async fn start_restore(
             &format!("restore-{}", mig.id),
             &on_progress,
         )?;
+        let snapshot_device = snapshot.as_ref().map(|g| g.device_path());
         migrator::restore_with_snapshot(
             &RealFileOps,
             &store,
@@ -806,7 +808,7 @@ pub async fn start_restore(
             &mig,
             &on_progress,
             &task_cancel,
-            snapshot,
+            snapshot_device,
         )
     })
     .await
