@@ -11,8 +11,6 @@ const mocks = vi.hoisted(() => ({
   expandNode: vi.fn(),
   revealNode: vi.fn(),
   listRecommended: vi.fn(),
-  restartElevated: vi.fn(),
-  takeStartupScanIntent: vi.fn(),
   cancelScan: vi.fn(),
   onProgress: vi.fn(),
   onScanProgress: vi.fn(),
@@ -94,7 +92,6 @@ beforeEach(() => {
   mocks.expandNode.mockReset().mockResolvedValue(page([], null))
   mocks.revealNode.mockReset().mockResolvedValue([])
   mocks.listRecommended.mockReset().mockResolvedValue([])
-  mocks.restartElevated.mockReset().mockResolvedValue(true)
   mocks.cancelScan.mockReset().mockResolvedValue(true)
   mocks.onScanProgress.mockResolvedValue(vi.fn())
   mocks.onScanInvalidated.mockImplementation(async (handler: (event: ScanInvalidatedEvent) => void) => {
@@ -150,7 +147,6 @@ describe('scan 状态机', () => {
     expect(mocks.scanDrive).toHaveBeenCalledTimes(2)
     expect(mocks.scanDrive).toHaveBeenNthCalledWith(1, 'auto')
     expect(mocks.scanDrive).toHaveBeenNthCalledWith(2, 'filesystem')
-    expect(mocks.restartElevated).not.toHaveBeenCalled()
     expect(globalThis.confirm).not.toHaveBeenCalled()
     expect(store.source).toBe('filesystem')
     expect(store.scanId).toBe('fs')
@@ -167,7 +163,6 @@ describe('scan 状态机', () => {
 
     await store.scan('auto')
 
-    expect(mocks.restartElevated).not.toHaveBeenCalled()
     expect(globalThis.confirm).not.toHaveBeenCalled()
     expect(mocks.scanDrive).toHaveBeenNthCalledWith(2, 'filesystem')
     expect(mocks.scanDrive).toHaveBeenNthCalledWith(3, 'filesystem')

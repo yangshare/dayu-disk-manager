@@ -1,8 +1,7 @@
 <script setup lang="ts">
-import { onMounted, onUnmounted, ref } from 'vue'
+import { onMounted, onUnmounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useMigrateStore } from '../stores/migrate'
-import { ipc } from '../ipc/invoke'
 import ProgressStage from '../components/ProgressStage.vue'
 import SizeCell from '../components/SizeCell.vue'
 import { ArrowLeft, ArrowRight, CheckCircle2, CircleAlert, FolderKanban, LoaderCircle, X } from '@lucide/vue'
@@ -19,14 +18,6 @@ onUnmounted(() => store.cleanup())
 async function confirm() {
   await store.run(migrationId, src, presetId)
   if (store.result?.ok) router.push({ name: 'links' })
-}
-
-const elevating = ref(false)
-async function restartElevated() {
-  elevating.value = true
-  try { await ipc.restartElevated() }
-  catch (e) { store.error = String(e) }
-  finally { elevating.value = false }
 }
 </script>
 
@@ -55,6 +46,7 @@ async function restartElevated() {
       </section>
 
       <div v-if="store.error" class="notice notice-error">{{ store.error }}</div>
+      <div v-if="store.vssNotice" class="notice notice-warn">{{ store.vssNotice }}</div>
       <section v-if="store.prechecking" class="section-empty compact">
         <LoaderCircle class="spinning" :size="22" /> <span>正在检查目录和目标磁盘…</span>
       </section>
@@ -70,14 +62,11 @@ async function restartElevated() {
             <input type="checkbox" v-model="store.enableVss" :disabled="!store.report.vssAvailable" />
             <span>启用 VSS 卷影快照（绕过被占用文件）</span>
           </label>
-          <p v-if="store.enableVss" class="vss-warn">⚠ 迁移期间请勿修改源目录：快照创建后、改名前的改动不会进入迁移结果。</p>
-          <div v-if="!store.report.vssAvailable" class="vss-unavailable">
-            <span>VSS 需要管理员权限</span>
-            <button class="button button-secondary" :disabled="elevating" @click="restartElevated">
-              <LoaderCircle v-if="elevating" class="spinning" :size="15" />
-              以管理员重启
-            </button>
-          </div>
+          <p v-if="!store.report.vssAvailable" class="vss-hint">当前环境不支持 VSS 快照</p>
+          <template v-else-if="store.enableVss">
+            <p class="vss-warn">⚠ 迁移期间请勿修改源目录：快照创建后、改名前的改动不会进入迁移结果。</p>
+            <p class="vss-hint">首次启用快照可能弹出一次系统管理员授权；授权仅在后台完成，不会重启软件。</p>
+          </template>
         </div>
         <ul v-if="store.report.blockers.length || store.report.warnings.length" class="check-list">
           <li v-for="b in store.report.blockers" :key="b" class="check-block"><CircleAlert :size="16" /> {{ b }}</li>
@@ -122,7 +111,8 @@ async function restartElevated() {
 .vss-check.disabled { color: var(--text-tertiary); cursor: not-allowed; }
 .vss-check input { accent-color: var(--accent); }
 .vss-warn { margin: 9px 0 0; color: #a96800; font-size: 11px; line-height: 1.5; }
-.vss-unavailable { display: flex; align-items: center; gap: 10px; margin-top: 9px; color: var(--text-tertiary); font-size: 11px; }
+.vss-hint { margin: 6px 0 0; color: var(--text-tertiary); font-size: 11px; line-height: 1.5; }
+.notice-warn { color: #a96800; background: #fff3d8; border: 1px solid #f0d9a8; }
 .action-row { display: flex; gap: 8px; }
 .section-empty { display: flex; flex-direction: column; align-items: center; gap: 11px; padding: 64px 20px; color: var(--text-tertiary); text-align: center; }
 .section-empty strong { color: var(--text-secondary); font-size: 14px; }
