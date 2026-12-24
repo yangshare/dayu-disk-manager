@@ -1,6 +1,6 @@
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import type {
-  ProgressEvent, ScanInvalidatedEvent, ScanPatchedEvent, ScanProgressEvent,
+  ProgressEvent, ScanInvalidatedEvent, ScanPatchedEvent, ScanProgressEvent, VssDegradedEvent,
 } from './types'
 
 export async function onProgress(cb: (event: ProgressEvent) => void): Promise<UnlistenFn> {
@@ -21,4 +21,10 @@ export async function onScanPatched(
   cb: (event: ScanPatchedEvent) => void,
 ): Promise<UnlistenFn> {
   return listen<ScanPatchedEvent>('dayu://scan-patched', (event) => cb(event.payload))
+}
+
+export async function onVssDegraded(
+  cb: (event: VssDegradedEvent) => void,
+): Promise<UnlistenFn> {
+  return listen<VssDegradedEvent>('dayu://vss-degraded', (event) => cb(event.payload))
 }
