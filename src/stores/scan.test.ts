@@ -199,6 +199,23 @@ describe('scan 状态机', () => {
     expect(store.scanId).toBe('scan-1')
     expect(store.error).toContain('根目录记录缺失')
   })
+
+  it('silentFallback 时快速扫描失败直接改用 filesystem，不弹确认框', async () => {
+    mocks.scanDrive.mockReset()
+      .mockResolvedValueOnce({
+        kind: 'fast_scan_unavailable',
+        reason: { kind: 'unsupported_filesystem', actual: 'fat32' },
+      })
+      .mockResolvedValueOnce(complete('fs', 'filesystem'))
+    const store = useScanStore()
+
+    await store.scan('auto', { silentFallback: true })
+
+    expect(globalThis.confirm).not.toHaveBeenCalled()
+    expect(mocks.scanDrive).toHaveBeenNthCalledWith(2, 'filesystem')
+    expect(store.source).toBe('filesystem')
+    expect(store.loading).toBe(false)
+  })
 })
 
 describe('失效与异步分页', () => {

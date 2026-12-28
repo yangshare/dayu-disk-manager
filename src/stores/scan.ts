@@ -207,7 +207,7 @@ export const useScanStore = defineStore('scan', () => {
     }
   }
 
-  async function scan(requestedMode: ScanMode = 'auto') {
+  async function scan(requestedMode: ScanMode = 'auto', options: { silentFallback?: boolean } = {}) {
     if (loading.value) return
     hasScanned.value = true
     loading.value = true
@@ -235,6 +235,10 @@ export const useScanStore = defineStore('scan', () => {
           continue
         }
         const reason = failureDescription(result.reason)
+        if (options.silentFallback) {
+          mode = 'filesystem'
+          continue
+        }
         const accepted = userConfirm(`${reason}\n是否改用文件系统扫描？`)
         if (!accepted) {
           error.value = reason
