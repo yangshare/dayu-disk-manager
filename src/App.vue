@@ -132,7 +132,7 @@ async function closeWindow() {
             <ShieldCheck :size="15" />
             <span>本地运行 · 数据不上传</span>
           </div>
-          <span v-if="version" class="sidebar-version" data-testid="app-version">v{{ version }}</span>
+          <span v-if="version" class="sidebar-version" data-testid="app-version">版本号：v{{ version }}</span>
         </div>
       </aside>
       <main class="content"><RouterView /></main>

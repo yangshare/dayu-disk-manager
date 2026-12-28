@@ -241,7 +241,7 @@ describe('App 左下角版本号', () => {
   it('显示运行时版本号', async () => {
     const wrapper = await mountApp()
     expect(mocks.getVersion).toHaveBeenCalledTimes(1)
-    expect(wrapper.get('[data-testid="app-version"]').text()).toBe('v0.1.0')
+    expect(wrapper.get('[data-testid="app-version"]').text()).toBe('版本号：v0.1.0')
     expect(wrapper.get('.sidebar-footer').text()).toContain('本地运行 · 数据不上传')
   })
 
