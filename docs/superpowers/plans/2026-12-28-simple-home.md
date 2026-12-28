@@ -51,7 +51,7 @@
 
 ---
 
-### 任务 1：后端盘符容量命令
+### Task 1: 后端盘符容量命令
 
 **文件：**
 - 修改：`src-tauri/src/win32.rs`
@@ -163,7 +163,7 @@ git commit -m "feat(backend): 新增盘符容量枚举命令 list_drives"
 
 ---
 
-### 任务 2：空间不足阻断项改人话单位
+### Task 2: 空间不足阻断项改人话单位
 
 **文件：**
 - 修改：`src-tauri/src/safety.rs`
@@ -227,7 +227,7 @@ git commit -m "fix(safety): 空间不足提示改用 GB/MB 人话单位"
 
 ---
 
-### 任务 3：前端 IPC 类型与 humanizeError
+### Task 3: 前端 IPC 类型与 humanizeError
 
 **文件：**
 - 修改：`src/ipc/types.ts`
@@ -338,7 +338,7 @@ git commit -m "feat(ipc): 新增 listDrives 封装与错误人话化 humanizeErr
 
 ---
 
-### 任务 4：scanStore 静默降级选项
+### Task 4: scanStore 静默降级选项
 
 **文件：**
 - 修改：`src/stores/scan.ts`
@@ -405,7 +405,7 @@ git commit -m "feat(scan): scanStore 支持静默降级到文件系统扫描"
 
 ---
 
-### 任务 5：home store（扫描、清单、目标盘）
+### Task 5: home store（扫描、清单、目标盘）
 
 **文件：**
 - 新建：`src/stores/home.ts`
@@ -662,7 +662,7 @@ git commit -m "feat(home): 新增首页状态 store（扫描、可搬清单与�
 
 ---
 
-### 任务 6：home store（批量搬家、取消、完成、恢复原状）
+### Task 6: home store（批量搬家、取消、完成、恢复原状）
 
 **文件：**
 - 修改：`src/stores/home.ts`
@@ -874,7 +874,7 @@ git commit -m "feat(home): 首页批量搬家、取消、完成与恢复原状"
 
 ---
 
-### 任务 7：HomeView（空闲、扫描、清单、空状态）
+### Task 7: HomeView（空闲、扫描、清单、空状态）
 
 **文件：**
 - 新建：`src/composables/advancedMode.ts`
@@ -1105,7 +1105,7 @@ git commit -m "feat(home): 一键腾空间首页（空闲、扫描、清单与�
 
 ---
 
-### 任务 8：HomeView（搬家进度、完成、恢复原状）
+### Task 8: HomeView（搬家进度、完成、恢复原状）
 
 **文件：**
 - 修改：`src/views/HomeView.vue`
@@ -1249,7 +1249,7 @@ git commit -m "feat(home): 首页搬家进度、完成页与恢复原状"
 
 ---
 
-### 任务 9：路由、侧边栏高级模式与关闭确认
+### Task 9: 路由、侧边栏高级模式与关闭确认
 
 **文件：**
 - 修改：`src/router/index.ts`
