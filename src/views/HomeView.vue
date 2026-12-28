@@ -72,6 +72,47 @@ function goSettings() {
   advancedMode.value = true
   void router.push('/settings')
 }
+
+function goLinks() {
+  advancedMode.value = true
+  void router.push('/links')
+}
+
+const HUMAN_STEPS = ['检查能不能搬', '复制文件', '检查复制结果', '完成']
+
+const currentName = computed(() =>
+  store.items.find((i) => i.status === 'running')?.name ?? '')
+
+const currentStepIndex = computed(() => {
+  const stage = store.progress?.stage
+  if (!stage || stage === 'snapshot') return 0
+  if (stage === 'copying') return 1
+  if (stage === 'verifying' || stage === 'renaming_source' || stage === 'syncing') return 2
+  return 3
+})
+
+const okItems = computed(() => store.items.filter((i) => i.status === 'ok'))
+const failedItems = computed(() => store.items.filter((i) => i.status === 'failed'))
+const cancelledCount = computed(() => store.items.filter((i) => i.status === 'cancelled').length)
+
+async function confirmCancel() {
+  const ok = await ask('确定停止吗？已经复制一半的文件会自动清理，不会损坏原来的数据。', {
+    title: '停止搬家',
+    okLabel: '停止',
+    cancelLabel: '继续搬',
+    kind: 'warning',
+  })
+  if (ok) await store.cancelMigrate()
+}
+
+async function confirmUndo() {
+  const ok = await ask('确定把刚搬走的目录搬回原来的位置吗？', {
+    title: '恢复原状',
+    okLabel: '恢复',
+    cancelLabel: '取消',
+  })
+  if (ok) await store.undo()
+}
 </script>
 
 <template>
@@ -162,6 +203,66 @@ function goSettings() {
         <button class="button button-secondary" data-testid="home-rescan" @click="store.startScan()">重新扫描</button>
       </div>
     </section>
+
+    <section v-else-if="store.phase === 'migrating'" class="home-panel" data-testid="home-migrating">
+      <h3 class="home-heading">正在搬家：第 {{ store.currentIndex }}/{{ store.runTotal }} 个 · {{ currentName }}</h3>
+      <ol class="home-steps">
+        <li
+          v-for="(step, i) in HUMAN_STEPS"
+          :key="step"
+          :class="{ done: i < currentStepIndex, current: i === currentStepIndex }"
+        >
+          {{ step }}
+        </li>
+      </ol>
+      <div class="capacity-bar"><div class="capacity-fill" :style="{ width: `${store.progress?.percent ?? 0}%` }" /></div>
+      <p class="home-note">
+        <strong>{{ store.progress?.percent ?? 0 }}%</strong>
+        <template v-if="store.progress?.transfer">
+          · 已处理 {{ formatSize(store.progress.transfer.completedBytes) }} / {{ formatSize(store.progress.transfer.totalBytes ?? store.progress.transfer.completedBytes) }}
+        </template>
+      </p>
+      <button class="button button-secondary" data-testid="home-cancel" :disabled="store.cancelling" @click="confirmCancel">
+        <Square :size="14" /> 停止搬家
+      </button>
+    </section>
+
+    <section v-else-if="store.phase === 'done'" class="home-panel" data-testid="home-result">
+      <h3 class="home-heading">✅ 已腾出 {{ formatSize(store.freedBytes) }}，C 盘现在剩 {{ formatSize(store.cFreeBytes ?? 0) }}</h3>
+      <ul v-if="okItems.length > 0" class="home-list">
+        <li v-for="item in okItems" :key="item.path" class="home-item home-item-label">
+          <strong>{{ item.name }}</strong>
+          <SizeCell :bytes="item.sizeBytes" />
+          <span v-if="item.note" class="muted">{{ item.note }}</span>
+        </li>
+      </ul>
+      <ul v-if="failedItems.length > 0" class="home-list">
+        <li v-for="item in failedItems" :key="item.path" class="home-item home-fail">
+          没搬成：{{ item.name }}（{{ item.reason }}）
+        </li>
+      </ul>
+      <p v-if="cancelledCount > 0" class="home-note">已停止，剩余 {{ cancelledCount }} 个没有搬</p>
+      <p v-if="store.needsRecovery" class="home-note">
+        有目录需要修复，请到高级模式查看
+        <button class="button button-secondary" data-testid="home-go-links" @click="goLinks">去查看</button>
+      </p>
+      <p v-if="store.vssDegraded" class="home-note">有文件正在使用，已自动用普通方式完成，不影响结果。</p>
+      <ul v-if="store.undoFailures.length > 0" class="home-list">
+        <li v-for="(failure, i) in store.undoFailures" :key="i" class="home-item home-fail">恢复失败：{{ failure }}</li>
+      </ul>
+      <div class="home-actions">
+        <button class="button button-primary" data-testid="home-done" @click="store.reset()">完成</button>
+        <button
+          v-if="okItems.length > 0"
+          class="button button-secondary"
+          data-testid="home-undo"
+          :disabled="store.undoing"
+          @click="confirmUndo"
+        >
+          {{ store.undoing ? '正在恢复原状…' : '搬错了？恢复原状' }}
+        </button>
+      </div>
+    </section>
   </div>
 </template>
 
@@ -183,6 +284,11 @@ function goSettings() {
 .home-target select { min-height: 34px; padding: 0 10px; border: 1px solid var(--line); border-radius: 7px; background: white; }
 .home-actions { display: flex; gap: 8px; }
 .home-empty { align-items: center; text-align: center; padding: 46px 24px; }
+.home-steps { display: flex; flex-wrap: wrap; gap: 8px; margin: 0; padding: 0; list-style: none; }
+.home-steps li { padding: 4px 10px; border-radius: 999px; background: var(--surface-muted); color: var(--text-tertiary); font-size: 12px; }
+.home-steps li.done { color: #18794e; background: #e8f8ef; }
+.home-steps li.current { color: var(--accent-dark); background: #e2efff; font-weight: 650; }
+.home-fail { color: #b42318; font-size: 12px; }
 .notice-success { color: #18794e; background: #edf9f2; border: 1px solid #c9efd9; }
 .notice-warn { color: #a96800; background: #fff3d8; border: 1px solid #f0d9a8; display: inline-flex; align-items: center; gap: 8px; }
 .spinning { animation: spin 1s linear infinite; }

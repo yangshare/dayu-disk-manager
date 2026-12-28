@@ -173,3 +173,108 @@ describe('HomeView 首页与清单', () => {
     expect(wrapper.get('[data-testid="home-migrate"]').attributes('disabled')).toBeDefined()
   })
 })
+
+describe('HomeView 搬家、完成与恢复原状', () => {
+  async function toReview() {
+    const wrapper = mount(HomeView)
+    await flushPromises()
+    await wrapper.get('[data-testid="home-start"]').trigger('click')
+    await flushPromises()
+    return wrapper
+  }
+
+  it('搬家进行中显示第几个、四步进度与停止按钮', async () => {
+    let resolveMigrate: (v: { id: string; status: string }) => void = () => {}
+    mocks.startMigrate.mockReturnValueOnce(new Promise((resolve) => { resolveMigrate = resolve }))
+    const wrapper = await toReview()
+    await wrapper.get('[data-testid="home-migrate"]').trigger('click')
+    await flushPromises()
+
+    const text = wrapper.text()
+    expect(text).toContain('正在搬家：第 1/2 个 · 微信文件')
+    expect(text).toContain('检查能不能搬')
+    expect(text).toContain('复制文件')
+    expect(text).toContain('检查复制结果')
+    expect(wrapper.find('[data-testid="home-cancel"]').exists()).toBe(true)
+
+    resolveMigrate({ id: 'm-1', status: 'active' })
+    await flushPromises()
+    await flushPromises()
+    expect(wrapper.find('[data-testid="home-done"]').exists()).toBe(true)
+  })
+
+  it('显示进度事件里的百分比与已处理大小', async () => {
+    let progressHandler: ((event: { taskId: string; stage: string; percent: number; message: string; transfer?: { phase: string; completedBytes: number; totalBytes: number; completedFiles: number; totalFiles: number } }) => void) | null = null
+    mocks.onProgress.mockImplementation(async (cb: typeof progressHandler) => { progressHandler = cb; return vi.fn() })
+    let resolveMigrate: (v: { id: string; status: string }) => void = () => {}
+    mocks.startMigrate.mockReturnValueOnce(new Promise((resolve) => { resolveMigrate = resolve }))
+    const wrapper = await toReview()
+    await wrapper.get('[data-testid="home-migrate"]').trigger('click')
+    await flushPromises()
+
+    const calls = mocks.startMigrate.mock.calls
+    const migrationId = calls[calls.length - 1]![0] as string
+    progressHandler!({
+      taskId: `task-${migrationId}`, stage: 'copying', percent: 40, message: '复制中',
+      transfer: { phase: 'copying', completedBytes: 10 * GB, totalBytes: 32 * GB, completedFiles: 10, totalFiles: 32 },
+    })
+    await flushPromises()
+    expect(wrapper.text()).toContain('40%')
+    expect(wrapper.text()).toContain('10.0 GB / 32.0 GB')
+
+    resolveMigrate({ id: 'm-1', status: 'active' })
+    await flushPromises()
+  })
+
+  it('完成后显示已腾出、C 盘剩余、成功项与恢复按钮', async () => {
+    mocks.ask.mockResolvedValueOnce(true)
+    const wrapper = await toReview()
+    await wrapper.get('[data-testid="home-migrate"]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('已腾出 40.0 GB')
+    expect(wrapper.text()).toContain('C 盘现在剩 132.0 GB')
+    await wrapper.get('[data-testid="home-undo"]').trigger('click')
+    await flushPromises()
+    expect(mocks.ask).toHaveBeenCalledWith('确定把刚搬走的目录搬回原来的位置吗？', expect.objectContaining({ title: '恢复原状' }))
+    expect(mocks.startRestore).toHaveBeenCalledTimes(2)
+  })
+
+  it('完成页列出没搬成的目录与人话原因', async () => {
+    mocks.precheckMigrate.mockImplementation(async (path: string) => path.includes('WeChat')
+      ? { ok: false, warnings: [], blockers: ['目标盘空间不足：需要约 34.5 GB（含余量），目标盘只剩 12.1 GB'], sourceSizeBytes: 32 * GB, targetFreeBytes: 12 * GB, vssAvailable: true }
+      : { ok: true, warnings: [], blockers: [], sourceSizeBytes: 8 * GB, targetFreeBytes: 200 * GB, vssAvailable: true })
+    const wrapper = await toReview()
+    await wrapper.get('[data-testid="home-migrate"]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('没搬成：微信文件')
+    expect(wrapper.text()).toContain('目标盘空间不够了，换一个盘或清理空间后再试')
+  })
+
+  it('点完成回到空闲页', async () => {
+    const wrapper = await toReview()
+    await wrapper.get('[data-testid="home-migrate"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="home-done"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="home-idle"]').exists()).toBe(true)
+  })
+
+  it('搬家途中卸载再挂载首页仍显示搬家进度', async () => {
+    let resolveMigrate: (v: { id: string; status: string }) => void = () => {}
+    mocks.startMigrate.mockReturnValueOnce(new Promise((resolve) => { resolveMigrate = resolve }))
+    const wrapper = await toReview()
+    await wrapper.get('[data-testid="home-migrate"]').trigger('click')
+    await flushPromises()
+    wrapper.unmount()
+
+    const remounted = mount(HomeView)
+    await flushPromises()
+    expect(remounted.text()).toContain('正在搬家：第 1/2 个')
+
+    resolveMigrate({ id: 'm-1', status: 'active' })
+    await flushPromises()
+    await flushPromises()
+  })
+})
