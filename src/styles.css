@@ -82,7 +82,8 @@ button:disabled { cursor: default; opacity: .56; }
 .nav-list a.router-link-active { color: var(--accent-dark); background: #e2efff; font-weight: 600; }
 .advanced-toggle { display: flex; align-items: center; min-height: 32px; margin-top: auto; margin-bottom: 8px; padding: 0 10px; border: 1px dashed #d5d5db; border-radius: 8px; color: var(--text-tertiary); background: transparent; font-size: 11px; text-align: left; }
 .advanced-toggle:hover { color: var(--text-primary); background: #e9e9ed; }
-.sidebar-footer { display: flex; align-items: center; gap: 7px; padding: 12px 10px 2px; border-top: 1px solid #e5e5e8; color: #a0a0a7; font-size: 10px; }
+.sidebar-footer { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; padding: 12px 10px 2px; border-top: 1px solid #e5e5e8; color: #a0a0a7; font-size: 10px; }
+.sidebar-trust { display: flex; align-items: center; gap: 7px; }
 .content { min-width: 0; flex: 1; overflow: auto; background: var(--surface); }
 
 .page { width: 100%; min-height: 100%; padding: 38px clamp(28px, 3vw, 56px) 52px; }
@@ -203,7 +204,7 @@ code { color: var(--text-secondary); font-size: 12px; }
   .brand { justify-content: center; padding: 0 0 25px; }
   .brand > div:last-child, .nav-label, .nav-list a span, .sidebar-footer span { display: none; }
   .nav-list a { justify-content: center; padding: 0; }
-  .sidebar-footer { justify-content: center; padding-left: 0; padding-right: 0; }
+  .sidebar-footer { align-items: center; padding-left: 0; padding-right: 0; }
   .page { padding: 25px 18px 35px; }
   .page-header { align-items: flex-start; flex-direction: column; gap: 17px; }
   .scan-empty { margin-top: 25px; padding: 35px 20px; }

@@ -12,9 +12,12 @@ const mocks = vi.hoisted(() => ({
   checkForUpdates: vi.fn(),
   push: vi.fn(),
   routeName: 'home',
+  getVersion: vi.fn(),
+  isTauri: true,
 }))
 
-vi.mock('@tauri-apps/api/core', () => ({ isTauri: () => true }))
+vi.mock('@tauri-apps/api/core', () => ({ isTauri: () => mocks.isTauri }))
+vi.mock('@tauri-apps/api/app', () => ({ getVersion: mocks.getVersion }))
 vi.mock('@tauri-apps/api/window', () => ({
   getCurrentWindow: () => ({
     onCloseRequested: mocks.onCloseRequested,
@@ -89,6 +92,8 @@ beforeEach(async () => {
   mocks.routeName = 'home'
   const { advancedMode } = await import('./composables/advancedMode')
   advancedMode.value = false
+  mocks.getVersion.mockReset().mockResolvedValue('0.1.0')
+  mocks.isTauri = true
 })
 
 async function mountApp() {
@@ -229,5 +234,28 @@ describe('App 简化模式导航', () => {
       '正在恢复原状中，关闭窗口将中断恢复。确定要关闭吗？',
       expect.objectContaining({ kind: 'warning' }),
     )
+  })
+})
+
+describe('App 左下角版本号', () => {
+  it('显示运行时版本号', async () => {
+    const wrapper = await mountApp()
+    expect(mocks.getVersion).toHaveBeenCalledTimes(1)
+    expect(wrapper.get('[data-testid="app-version"]').text()).toBe('v0.1.0')
+    expect(wrapper.get('.sidebar-footer').text()).toContain('本地运行 · 数据不上传')
+  })
+
+  it('取版本失败时不显示版本行', async () => {
+    mocks.getVersion.mockRejectedValue(new Error('boom'))
+    const wrapper = await mountApp()
+    expect(wrapper.find('[data-testid="app-version"]').exists()).toBe(false)
+    expect(wrapper.get('.sidebar-footer').text()).not.toContain('v')
+  })
+
+  it('非 Tauri 环境不取版本也不显示', async () => {
+    mocks.isTauri = false
+    const wrapper = await mountApp()
+    expect(mocks.getVersion).not.toHaveBeenCalled()
+    expect(wrapper.find('[data-testid="app-version"]').exists()).toBe(false)
   })
 })

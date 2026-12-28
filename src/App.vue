@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { onMounted, onUnmounted } from 'vue'
+import { onMounted, onUnmounted, ref } from 'vue'
 import { RouterView, RouterLink, useRoute, useRouter } from 'vue-router'
 import { isTauri } from '@tauri-apps/api/core'
+import { getVersion } from '@tauri-apps/api/app'
 import { getCurrentWindow, type CloseRequestedEvent } from '@tauri-apps/api/window'
 import type { UnlistenFn } from '@tauri-apps/api/event'
 import {
@@ -21,6 +22,7 @@ const appWindow = isTauri() ? getCurrentWindow() : null
 const scanStore = useScanStore()
 const migrateStore = useMigrateStore()
 const homeStore = useHomeStore()
+const version = ref('')
 const route = useRoute()
 const router = useRouter()
 
@@ -50,6 +52,9 @@ onMounted(async () => {
   if (appWindow) {
     try { unlistenClose = await appWindow.onCloseRequested(handleCloseRequested) }
     catch { /* browser preview */ }
+  }
+  if (isTauri()) {
+    try { version.value = await getVersion() } catch { /* 版本号仅用于展示，失败可忽略 */ }
   }
   await scanStore.initialize()
   // 启动静默检查更新；失败由 composable 内部吞掉，绝不阻塞主界面
@@ -123,8 +128,11 @@ async function closeWindow() {
           {{ advancedMode ? '退出高级模式' : '高级模式' }}
         </button>
         <div class="sidebar-footer">
-          <ShieldCheck :size="15" />
-          <span>本地运行 · 数据不上传</span>
+          <div class="sidebar-trust">
+            <ShieldCheck :size="15" />
+            <span>本地运行 · 数据不上传</span>
+          </div>
+          <span v-if="version" class="sidebar-version" data-testid="app-version">v{{ version }}</span>
         </div>
       </aside>
       <main class="content"><RouterView /></main>
