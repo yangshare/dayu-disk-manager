@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { ask } from '@tauri-apps/plugin-dialog'
 import { LoaderCircle, Sparkles, Square } from '@lucide/vue'
@@ -22,30 +22,33 @@ const usedPercent = computed(() => {
   return Math.round(((store.cTotalBytes - store.cFreeBytes) / store.cTotalBytes) * 100)
 })
 
-const elapsedNow = ref(Date.now())
-let elapsedTimer: ReturnType<typeof setInterval> | undefined
-
-function stopElapsedTimer() {
-  if (elapsedTimer !== undefined) {
-    clearInterval(elapsedTimer)
-    elapsedTimer = undefined
-  }
+function formatCount(value: number): string {
+  return value.toLocaleString('zh-CN')
 }
 
-watch(() => scanStore.loading, (loading) => {
-  stopElapsedTimer()
-  if (!loading) return
-  elapsedNow.value = Date.now()
-  elapsedTimer = setInterval(() => { elapsedNow.value = Date.now() }, 500)
-}, { immediate: true })
+// 首页不展示技术词，扫描阶段用“正在做什么 + 实时计数”让用户看到扫描在动。
+const scanActivity = computed(() => {
+  const progress = scanStore.progress
+  if (!progress) return '正在准备开始查看…'
+  switch (progress.currentPhase) {
+    case 'reading_mft':
+      return progress.estimatedRecordSlots > 0
+        ? `正在读取文件记录 · 已读取 ${formatCount(progress.scannedRecords)} / ${formatCount(progress.estimatedRecordSlots)} 条`
+        : `正在读取文件记录 · 已读取 ${formatCount(progress.scannedRecords)} 条`
+    case 'aggregating':
+      return `正在整理目录结构 · 已找到 ${formatCount(progress.scannedFiles)} 个文件`
+    case 'annotating':
+      return `正在分析目录大小 · 已分析 ${formatCount(progress.scannedDirs)} 个目录 · ${formatCount(progress.scannedFiles)} 个文件`
+    case 'walking_fs':
+      return `正在查看文件夹 · 已查看 ${formatCount(progress.scannedDirs)} 个目录 · ${formatCount(progress.scannedFiles)} 个文件`
+  }
+})
 
-onUnmounted(stopElapsedTimer)
-
-const elapsedText = computed(() => {
-  const startedAt = scanStore.scanStartedAt
-  const seconds = startedAt === null ? 0 : Math.max(0, Math.floor((elapsedNow.value - startedAt) / 1000))
-  if (seconds < 60) return `${seconds} 秒`
-  return `${Math.floor(seconds / 60)} 分 ${seconds % 60} 秒`
+const scanPercent = computed<number | null>(() => {
+  const progress = scanStore.progress
+  if (!progress || progress.currentPhase !== 'reading_mft' || progress.estimatedRecordSlots <= 0) return null
+  const ratio = progress.scannedRecords / progress.estimatedRecordSlots
+  return Math.max(0, Math.min(100, Math.floor(ratio * 100)))
 })
 
 async function confirmCancelScan() {
@@ -175,7 +178,19 @@ async function confirmUndo() {
       <div class="home-loading">
         <LoaderCircle :size="28" class="spinning" />
         <strong>正在看看 C 盘里哪些东西可以搬走…</strong>
-        <span class="home-note">已用时 {{ elapsedText }}</span>
+        <span class="home-scan-activity" data-testid="home-scan-activity">{{ scanActivity }}</span>
+        <div
+          class="home-scan-progress"
+          data-testid="home-scan-progress"
+          :class="{ determinate: scanPercent !== null }"
+          role="progressbar"
+          aria-label="扫描进度"
+          aria-valuemin="0"
+          aria-valuemax="100"
+          :aria-valuenow="scanPercent ?? undefined"
+        >
+          <div class="home-scan-progress-fill" :style="scanPercent !== null ? { width: `${scanPercent}%` } : undefined" />
+        </div>
       </div>
       <button class="button button-secondary" data-testid="home-scan-cancel" :disabled="scanStore.cancelling" @click="confirmCancelScan">
         <Square :size="14" /> 停止扫描
@@ -329,6 +344,14 @@ async function confirmUndo() {
 .home-note { margin: 0; color: var(--text-tertiary); font-size: 12px; line-height: 1.5; }
 .home-loading { display: flex; flex-direction: column; align-items: center; gap: 8px; width: 100%; padding: 26px 0 10px; color: var(--accent); text-align: center; }
 .home-loading strong { color: var(--text-primary); font-size: 14px; }
+.home-scan-activity { color: var(--text-secondary); font-size: 12px; font-variant-numeric: tabular-nums; }
+.home-scan-progress { position: relative; width: min(460px, 100%); height: 4px; margin-top: 4px; overflow: hidden; border-radius: 999px; background: #e7f2ff; }
+.home-scan-progress-fill { height: 100%; border-radius: inherit; background: linear-gradient(90deg, var(--accent), #6db5ff); transition: width .35s ease; }
+.home-scan-progress:not(.determinate) .home-scan-progress-fill { position: absolute; top: 0; left: 0; width: 36%; animation: home-scan-indeterminate 1.3s ease-in-out infinite; }
+@keyframes home-scan-indeterminate {
+  0% { transform: translateX(-110%); }
+  100% { transform: translateX(300%); }
+}
 .home-heading { margin: 0; color: var(--text-primary); font-size: 15px; }
 .home-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(300px, 100%), 1fr)); gap: 8px; width: 100%; margin: 0; padding: 0; list-style: none; }
 .home-item { min-width: 0; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface-soft); }

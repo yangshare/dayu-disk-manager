@@ -160,7 +160,7 @@ describe('HomeView 首页与清单', () => {
     expect(wrapper.text()).toContain('C 盘已用 380.0 GB / 共 512.0 GB，只剩 132.0 GB')
   })
 
-  it('扫描中显示人话文案、已用时与停止按钮，确认后回到空闲页', async () => {
+  it('扫描中显示实时扫描活动、进度条与停止按钮，确认后回到空闲页', async () => {
     let resolveScan: (v: ScanDriveResult) => void = () => {}
     mocks.scanDrive.mockReturnValueOnce(new Promise((resolve) => { resolveScan = resolve }))
     mocks.ask.mockResolvedValueOnce(true)
@@ -170,7 +170,32 @@ describe('HomeView 首页与清单', () => {
     await flushPromises()
 
     expect(wrapper.text()).toContain('正在看看 C 盘里哪些东西可以搬走')
-    expect(wrapper.text()).toContain('已用时')
+    expect(wrapper.text()).not.toContain('已用时')
+    expect(wrapper.get('[data-testid="home-scan-activity"]').text()).toContain('正在准备开始查看')
+    const progressBar = wrapper.get('[data-testid="home-scan-progress"]')
+    expect(progressBar.classes()).not.toContain('determinate')
+
+    const { useScanStore } = await import('../stores/scan')
+    useScanStore().progress = {
+      scannedRecords: 500, scannedDirs: 0, scannedFiles: 0,
+      estimatedRecordSlots: 1000, currentPhase: 'reading_mft',
+    }
+    await flushPromises()
+    expect(wrapper.get('[data-testid="home-scan-activity"]').text()).toContain('500 / 1,000')
+    expect(progressBar.classes()).toContain('determinate')
+    expect(progressBar.attributes('aria-valuenow')).toBe('50')
+
+    useScanStore().progress = {
+      scannedRecords: 1000, scannedDirs: 3200, scannedFiles: 9000,
+      estimatedRecordSlots: 1000, currentPhase: 'annotating',
+    }
+    await flushPromises()
+    const activity = wrapper.get('[data-testid="home-scan-activity"]').text()
+    expect(activity).toContain('3,200')
+    expect(activity).toContain('9,000')
+    expect(activity).not.toMatch(/MFT|NTFS|VSS/)
+    expect(progressBar.classes()).not.toContain('determinate')
+
     await wrapper.get('[data-testid="home-scan-cancel"]').trigger('click')
     await flushPromises()
     expect(mocks.ask).toHaveBeenCalled()
