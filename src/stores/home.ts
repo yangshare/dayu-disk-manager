@@ -1,6 +1,7 @@
 import { computed, ref } from 'vue'
 import { defineStore } from 'pinia'
 import { ipc } from '../ipc/invoke'
+import { onProgress, onVssDegraded } from '../ipc/events'
 import type { DriveSpace, ProgressEvent } from '../ipc/types'
 import { humanizeError } from '../ipc/humanize'
 import { useScanStore } from './scan'
@@ -177,15 +178,129 @@ export const useHomeStore = defineStore('home', () => {
   }
 
   async function startMigrate() {
-    // 任务 6 实现
+    if (phase.value !== 'review' || selectedDrive.value === null) return
+    phase.value = 'migrating'
+    cancelling.value = false
+    freedBytes.value = 0
+    progress.value = null
+    vssDegraded.value = false
+    needsRecovery.value = false
+    undoFailures.value = []
+    statusMessage.value = null
+    error.value = null
+
+    const targets = items.value.filter((i) => i.checked)
+    runTotal.value = targets.length
+    let currentMigrationId: string | null = null
+    const unlistenProgress = await onProgress((event) => {
+      if (currentMigrationId && event.taskId === `task-${currentMigrationId}`) {
+        progress.value = event
+      }
+    })
+    const unlistenVss = await onVssDegraded(() => {
+      vssDegraded.value = true
+    })
+    let cancelled = false
+    try {
+      for (let idx = 0; idx < targets.length; idx += 1) {
+        const item = targets[idx]!
+        if (cancelled || cancelling.value) {
+          item.status = 'cancelled'
+          continue
+        }
+        currentIndex.value = idx + 1
+        item.status = 'running'
+        currentPath.value = item.path
+        progress.value = null
+        try {
+          const report = await ipc.precheckMigrate(item.path)
+          if (cancelling.value) {
+            item.status = 'cancelled'
+            cancelled = true
+            continue
+          }
+          if (!report.ok) {
+            item.status = 'failed'
+            item.reason = humanizeError(report.blockers[0] ?? '')
+            continue
+          }
+          const migrationId = crypto.randomUUID?.() ?? `m-${Date.now()}-${idx}`
+          currentMigrationId = migrationId
+          const migration = await ipc.startMigrate(
+            migrationId, item.path, item.presetId, report.vssAvailable,
+          )
+          item.status = 'ok'
+          item.migrationId = migrationId
+          if (migration.status === 'old_pending_delete') item.note = '旧文件稍后清理'
+          freedBytes.value += item.sizeBytes
+        } catch (e) {
+          if (cancelling.value && String(e).includes('用户取消')) {
+            item.status = 'cancelled'
+            cancelled = true
+            continue
+          }
+          const links = await ipc.listLinks().catch(() => [])
+          const record = links.find((l) =>
+            l.source.toLowerCase() === item.path.toLowerCase()
+            && l.status === 'old_pending_delete')
+          if (record) {
+            item.status = 'ok'
+            item.migrationId = record.id
+            item.note = '旧文件稍后清理'
+            freedBytes.value += item.sizeBytes
+          } else {
+            item.status = 'failed'
+            item.reason = humanizeError(e)
+          }
+        }
+        if (cancelling.value) cancelled = true
+      }
+      if (items.value.some((i) => i.status === 'failed')) {
+        const advice = await ipc.getRecoveryAdvice().catch(() => [])
+        needsRecovery.value = advice.length > 0
+      }
+    } finally {
+      unlistenProgress()
+      unlistenVss()
+      currentPath.value = null
+      progress.value = null
+      phase.value = 'done'
+      await loadDrives()
+    }
   }
 
   async function cancelMigrate() {
-    // 任务 6 实现
+    if (phase.value !== 'migrating') return
+    cancelling.value = true
+    try {
+      await ipc.cancelMigrate()
+    } catch (e) {
+      cancelling.value = false
+      error.value = humanizeError(e)
+    }
   }
 
   async function undo() {
-    // 任务 6 实现
+    if (undoing.value) return
+    undoing.value = true
+    undoFailures.value = []
+    const okItems = items.value.filter((i) => i.status === 'ok' && i.migrationId)
+    try {
+      for (const item of okItems) {
+        try {
+          await ipc.startRestore(item.migrationId!, false)
+        } catch (e) {
+          undoFailures.value.push(`${item.name}：${humanizeError(e)}`)
+        }
+      }
+      if (undoFailures.value.length === 0) {
+        await loadDrives()
+        reset()
+        statusMessage.value = '已恢复原状'
+      }
+    } finally {
+      undoing.value = false
+    }
   }
 
   function reset() {

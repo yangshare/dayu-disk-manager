@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { flushPromises } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { useHomeStore } from './home'
 import type { Config, DriveSpace, TreeNode } from '../ipc/types'
@@ -182,5 +183,164 @@ describe('home store 扫描与清单', () => {
     await store.selectDrive('D')
     expect(store.selectedDrive).toBe('E')
     expect(store.error).toBe('出了点问题，可以到高级模式查看详情')
+  })
+})
+
+describe('home store 搬家、取消与恢复原状', () => {
+  async function ready(store: ReturnType<typeof useHomeStore>) {
+    scanMock.recommended = [
+      treeNode('C:\\wechat', { sizeBytes: 300, matchedPreset: 'wechat', autoMigrate: true }),
+      treeNode('C:\\qq', { sizeBytes: 500, matchedPreset: 'qq', autoMigrate: true }),
+    ]
+    await store.loadDrives()
+    await store.startScan()
+  }
+
+  it('全部成功：累加已腾出、刷新 C 盘剩余并进入完成页', async () => {
+    let driveCalls = 0
+    mocks.listDrives.mockImplementation(async () => {
+      driveCalls += 1
+      return [
+        drive('C', driveCalls === 1 ? 132 * GB : 200 * GB, { totalBytes: 512 * GB }),
+        drive('D', 210 * GB),
+      ]
+    })
+    const store = useHomeStore()
+    await ready(store)
+    await store.startMigrate()
+
+    expect(mocks.startMigrate).toHaveBeenCalledTimes(2)
+    expect(mocks.startMigrate).toHaveBeenNthCalledWith(1, expect.any(String), 'C:\\qq', 'qq', true)
+    expect(store.phase).toBe('done')
+    expect(store.freedBytes).toBe(800)
+    expect(store.cFreeBytes).toBe(200 * GB)
+    expect(store.runTotal).toBe(2)
+    expect(store.items.every((i) => i.status === 'ok')).toBe(true)
+  })
+
+  it('预检阻断跳过该项并继续其余项，原因转成人话', async () => {
+    const store = useHomeStore()
+    await ready(store)
+    mocks.precheckMigrate.mockImplementation(async (path: string) => path === 'C:\\wechat'
+      ? { ok: false, warnings: [], blockers: ['目标盘空间不足：需要约 34.5 GB（含余量），目标盘只剩 12.1 GB'], sourceSizeBytes: 300, targetFreeBytes: 100, vssAvailable: true }
+      : { ok: true, warnings: [], blockers: [], sourceSizeBytes: 500, targetFreeBytes: 1e9, vssAvailable: true })
+
+    await store.startMigrate()
+
+    const wechat = store.items.find((i) => i.path === 'C:\\wechat')!
+    expect(wechat.status).toBe('failed')
+    expect(wechat.reason).toBe('目标盘空间不够了，换一个盘或清理空间后再试')
+    expect(mocks.startMigrate).toHaveBeenCalledTimes(1)
+    expect(store.freedBytes).toBe(500)
+    expect(store.phase).toBe('done')
+  })
+
+  it('预检本身抛错时记该项失败并继续下一项', async () => {
+    const store = useHomeStore()
+    await ready(store)
+    mocks.precheckMigrate.mockImplementation(async (path: string) => {
+      if (path === 'C:\\wechat') throw new Error('Win32 错误: 系统找不到指定的路径')
+      return { ok: true, warnings: [], blockers: [], sourceSizeBytes: 1024, targetFreeBytes: 1e9, vssAvailable: true }
+    })
+
+    await store.startMigrate()
+
+    expect(store.items.find((i) => i.path === 'C:\\wechat')!.status).toBe('failed')
+    expect(store.items.find((i) => i.path === 'C:\\qq')!.status).toBe('ok')
+  })
+
+  it('startMigrate 抛错但有 old_pending_delete 记录时改判成功并附注', async () => {
+    const store = useHomeStore()
+    await ready(store)
+    mocks.startMigrate.mockRejectedValueOnce(new Error('迁移失败: 记录写入失败，oldPath 保留'))
+    mocks.listLinks.mockResolvedValue([{
+      id: 'm-9', source: 'C:\\qq', target: 'D:\\Migrated\\qq\\m-9\\data', preset: 'qq',
+      createdAt: '', status: 'old_pending_delete', valid: true, broken: false,
+    }])
+
+    await store.startMigrate()
+
+    const qq = store.items.find((i) => i.path === 'C:\\qq')!
+    expect(qq.status).toBe('ok')
+    expect(qq.migrationId).toBe('m-9')
+    expect(qq.note).toBe('旧文件稍后清理')
+    expect(store.freedBytes).toBe(800)
+  })
+
+  it('startMigrate 抛错且无记录记失败，继续下一项', async () => {
+    const store = useHomeStore()
+    await ready(store)
+    mocks.startMigrate.mockRejectedValueOnce(new Error('迁移失败: 目标盘空间不足'))
+
+    await store.startMigrate()
+
+    expect(store.items.find((i) => i.path === 'C:\\qq')!.status).toBe('failed')
+    expect(store.items.find((i) => i.path === 'C:\\qq')!.reason).toBe('目标盘空间不够了，换一个盘或清理空间后再试')
+    expect(store.items.find((i) => i.path === 'C:\\wechat')!.status).toBe('ok')
+    expect(store.freedBytes).toBe(300)
+  })
+
+  it('存在待恢复任务时 needsRecovery 为 true', async () => {
+    const store = useHomeStore()
+    await ready(store)
+    mocks.startMigrate.mockRejectedValueOnce(new Error('迁移失败: 建链失败'))
+    mocks.getRecoveryAdvice.mockResolvedValue([['task-1', 'C:\\qq', 'D:/x']])
+
+    await store.startMigrate()
+
+    expect(store.needsRecovery).toBe(true)
+  })
+
+  it('停止搬家后当前项照常完成，剩余项标记为已取消', async () => {
+    const store = useHomeStore()
+    await ready(store)
+    let resolveFirst: (value: { id: string; status: string }) => void = () => {}
+    mocks.startMigrate.mockReturnValueOnce(new Promise((resolve) => { resolveFirst = resolve }))
+
+    const pending = store.startMigrate()
+    await flushPromises()
+    await store.cancelMigrate()
+    resolveFirst({ id: 'm-1', status: 'active' })
+    await pending
+
+    expect(mocks.cancelMigrate).toHaveBeenCalled()
+    expect(store.items.find((i) => i.path === 'C:\\qq')!.status).toBe('ok')
+    expect(store.items.find((i) => i.path === 'C:\\wechat')!.status).toBe('cancelled')
+    expect(store.phase).toBe('done')
+  })
+
+  it('收到 vss-degraded 事件时置 vssDegraded', async () => {
+    let degraded: (() => void) | null = null
+    mocks.onVssDegraded.mockImplementation(async (cb: () => void) => { degraded = cb; return vi.fn() })
+    mocks.startMigrate.mockImplementationOnce(async () => { degraded?.(); return { id: 'm-1', status: 'active' } })
+    const store = useHomeStore()
+    await ready(store)
+    await store.startMigrate()
+
+    expect(store.vssDegraded).toBe(true)
+  })
+
+  it('undo 逐个还原成功项，全部成功后回到 idle 并提示已恢复原状', async () => {
+    const store = useHomeStore()
+    await ready(store)
+    await store.startMigrate()
+    await store.undo()
+
+    expect(mocks.startRestore).toHaveBeenCalledTimes(2)
+    expect(mocks.startRestore).toHaveBeenNthCalledWith(1, expect.any(String), false)
+    expect(store.phase).toBe('idle')
+    expect(store.statusMessage).toBe('已恢复原状')
+  })
+
+  it('undo 部分失败记录 undoFailures 并留在完成页', async () => {
+    const store = useHomeStore()
+    await ready(store)
+    await store.startMigrate()
+    mocks.startRestore.mockRejectedValueOnce(new Error('store 错误: 迁移记录不存在'))
+    await store.undo()
+
+    expect(store.phase).toBe('done')
+    expect(store.undoFailures).toHaveLength(1)
+    expect(store.undoFailures[0]).toContain('找不到这条搬移记录，请到高级模式处理')
   })
 })
