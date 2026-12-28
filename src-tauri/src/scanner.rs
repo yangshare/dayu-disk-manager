@@ -340,8 +340,9 @@ fn is_exact_migrated_status(status: &ScanItemStatus) -> bool {
 
 /// 标注 MFT 目录图，并返回根目录直接文件汇总。
 ///
-/// `link_valid` 通常应传 [`junction::verify`]；`target_size` 通常应传
-/// [`dir_size`]。两个回调保留为参数，避免单元测试依赖真实文件系统。
+/// `link_valid` 通常应传 [`junction::verify`]；回调保留为参数，避免单元测试
+/// 依赖真实文件系统。迁移目标大小不在扫描阶段递归统计（会触发跨盘整目录
+/// 遍历，耗时远超 MFT 解析本身）。
 /// MFT 的 skipped record 由 [`annotate_graph_with_skipped_records`] 传入；
 /// 此兼容包装默认按 0 处理。
 pub fn annotate_graph(
@@ -349,7 +350,6 @@ pub fn annotate_graph(
     cfg: &Config,
     migrations: &[Migration],
     link_valid: &dyn Fn(&Path) -> bool,
-    target_size: &dyn Fn(&Path) -> u64,
 ) -> RootFileSummary {
     annotate_graph_with_callbacks(
         graph,
@@ -357,7 +357,6 @@ pub fn annotate_graph(
         migrations,
         &junction::exists,
         link_valid,
-        target_size,
         0,
     )
 }
@@ -368,7 +367,6 @@ pub fn annotate_graph_with_skipped_records(
     cfg: &Config,
     migrations: &[Migration],
     link_valid: &dyn Fn(&Path) -> bool,
-    target_size: &dyn Fn(&Path) -> u64,
     skipped_records: u64,
 ) -> RootFileSummary {
     annotate_graph_with_callbacks(
@@ -377,7 +375,6 @@ pub fn annotate_graph_with_skipped_records(
         migrations,
         &junction::exists,
         link_valid,
-        target_size,
         skipped_records,
     )
 }
@@ -392,7 +389,6 @@ pub fn annotate_graph_with_callbacks(
     migrations: &[Migration],
     junction_exists: &dyn Fn(&Path) -> bool,
     link_valid: &dyn Fn(&Path) -> bool,
-    target_size: &dyn Fn(&Path) -> u64,
     skipped_records: u64,
 ) -> RootFileSummary {
     annotate_graph_with_progress(
@@ -401,7 +397,6 @@ pub fn annotate_graph_with_callbacks(
         migrations,
         junction_exists,
         link_valid,
-        target_size,
         skipped_records,
         &mut |_| {},
     )
@@ -416,7 +411,6 @@ pub fn annotate_graph_with_progress(
     migrations: &[Migration],
     junction_exists: &dyn Fn(&Path) -> bool,
     link_valid: &dyn Fn(&Path) -> bool,
-    target_size: &dyn Fn(&Path) -> u64,
     skipped_records: u64,
     progress: &mut dyn FnMut(u64),
 ) -> RootFileSummary {
@@ -513,10 +507,6 @@ pub fn annotate_graph_with_progress(
 
         if let Some((migration, status)) = matching_migration {
             node.migration_id = Some(migration.id.clone());
-            let target = Path::new(&migration.target);
-            if target.exists() {
-                node.linked_target_size_bytes = Some(target_size(target));
-            }
             node.scan_status = Some(status);
         } else if node.is_junction {
             node.scan_status = Some(ScanItemStatus::ExistingLink);
@@ -2308,7 +2298,6 @@ impl RealScanEngine {
             migrations,
             &junction::exists,
             &|source| junction::verify(source),
-            &dir_size,
             index.skipped_records,
             &mut |done| {
                 on_progress(ScanProgressEvent {
@@ -2452,7 +2441,6 @@ impl RealScanEngine {
             migrations,
             &junction::exists,
             &|source| junction::verify(source),
-            &dir_size,
             0,
             &mut |done| {
                 on_progress(ScanProgressEvent {
@@ -3506,7 +3494,7 @@ mod tests {
         }
 
         #[test]
-        fn annotation_marks_preset_junction_and_target_size_without_changing_occupancy() {
+        fn annotation_marks_preset_junction_without_walking_target_size() {
             let target = tempfile::tempdir().unwrap();
             let path = "C:\\Users\\alice\\Cache";
             let mut graph = make_graph(
@@ -3530,7 +3518,6 @@ mod tests {
                 &migrations,
                 &|_| true,
                 &|_| true,
-                &|_| 777,
                 0,
             );
 
@@ -3541,7 +3528,7 @@ mod tests {
             assert!(annotated.is_junction);
             assert_eq!(annotated.scan_status, Some(ScanItemStatus::Migrated));
             assert_eq!(annotated.migration_id.as_deref(), Some("m1"));
-            assert_eq!(annotated.linked_target_size_bytes, Some(777));
+            assert_eq!(annotated.linked_target_size_bytes, None);
             assert_eq!(annotated.subtree_size_bytes, 4096);
         }
 
@@ -3575,7 +3562,6 @@ mod tests {
                 &migrations,
                 &|_| true,
                 &|_| false,
-                &|_| 0,
                 0,
             );
             assert_eq!(
@@ -3603,7 +3589,6 @@ mod tests {
                 &pending,
                 &|_| true,
                 &|_| true,
-                &|_| 0,
                 0,
             );
             assert_eq!(
@@ -3631,7 +3616,6 @@ mod tests {
                 &active,
                 &|_| true,
                 &|_| true,
-                &|_| 0,
                 0,
             );
             assert_eq!(
@@ -3653,7 +3637,6 @@ mod tests {
                 &[],
                 &|_| true,
                 &|_| true,
-                &|_| 0,
                 0,
             );
             assert_eq!(
@@ -3679,7 +3662,6 @@ mod tests {
                 &[],
                 &|_| false,
                 &|_| true,
-                &|_| 0,
                 0,
             );
             assert!(!graph.nodes[&fileref(20, 1)].is_junction);
@@ -3711,7 +3693,6 @@ mod tests {
                 &migrations,
                 &|_| true,
                 &|_| true,
-                &|_| 0,
                 0,
             );
             assert_eq!(
@@ -3747,7 +3728,6 @@ mod tests {
                 &[],
                 &|_| false,
                 &|_| false,
-                &|_| 0,
                 0,
                 &mut |done| calls.push(done),
             );
@@ -3783,7 +3763,6 @@ mod tests {
                 &[],
                 &|_| false,
                 &|_| true,
-                &|_| 0,
                 0,
             );
             assert!(graph.nodes[&fileref(5, 1)].visible); // navigation ancestor
@@ -3811,7 +3790,6 @@ mod tests {
                 &[],
                 &|_| false,
                 &|_| true,
-                &|_| 0,
                 0,
             );
             assert!(graph.nodes[&fileref(5, 1)].visible);
