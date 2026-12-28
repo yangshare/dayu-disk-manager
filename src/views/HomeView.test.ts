@@ -27,7 +27,7 @@ vi.mock('../ipc/events', () => ({
   onProgress: mocks.onProgress, onVssDegraded: mocks.onVssDegraded,
   onScanProgress: mocks.onScanProgress, onScanInvalidated: mocks.onScanInvalidated, onScanPatched: mocks.onScanPatched,
 }))
-vi.mock('@tauri-apps/plugin-dialog', () => ({ ask: mocks.ask }))
+vi.mock('../composables/dialog', () => ({ ask: mocks.ask }))
 vi.mock('vue-router', () => ({ useRouter: () => ({ push: mocks.push }) }))
 
 import HomeView from './HomeView.vue'

@@ -14,6 +14,8 @@ import { useHomeStore } from './stores/home'
 import { advancedMode } from './composables/advancedMode'
 import { checkForUpdates } from './composables/useUpdater'
 import { confirmClose } from './composables/windowClose'
+import AppDialog from './components/AppDialog.vue'
+import UpdateDialog from './components/UpdateDialog.vue'
 
 const appWindow = isTauri() ? getCurrentWindow() : null
 const scanStore = useScanStore()
@@ -127,5 +129,8 @@ async function closeWindow() {
       </aside>
       <main class="content"><RouterView /></main>
     </div>
+
+    <AppDialog />
+    <UpdateDialog />
   </div>
 </template>

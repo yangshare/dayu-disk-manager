@@ -136,6 +136,62 @@ input, select { min-height: 35px; padding: 0 10px; color: var(--text-primary); b
 input:focus, select:focus { border-color: #8dbfff; box-shadow: 0 0 0 3px rgba(20, 126, 245, .11); }
 code { color: var(--text-secondary); font-size: 12px; }
 
+/* 应用内对话框：统一替代系统 MessageBox，风格与主界面一致。 */
+.dialog-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  background: rgba(32, 34, 45, .28);
+  backdrop-filter: blur(2px);
+}
+.dialog-card {
+  width: min(420px, 100%);
+  padding: 22px 22px 18px;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  background: var(--surface);
+  box-shadow: 0 24px 70px rgba(32, 34, 45, .22);
+}
+.dialog-header { display: flex; align-items: center; gap: 12px; }
+.dialog-icon {
+  display: grid;
+  width: 38px;
+  height: 38px;
+  flex: 0 0 38px;
+  place-items: center;
+  border-radius: 11px;
+}
+.dialog-icon-info { color: var(--accent-dark); background: #e7f2ff; }
+.dialog-icon-warning { color: #a96800; background: #fff3d8; }
+.dialog-icon-error { color: #b42318; background: #fff0ee; }
+.dialog-icon-success { color: #18794e; background: #edf9f2; }
+.dialog-heading { min-width: 0; flex: 1; }
+.dialog-title { margin: 0; color: var(--text-primary); font-size: 15px; font-weight: 700; }
+.dialog-close {
+  display: grid;
+  width: 28px;
+  height: 28px;
+  flex: 0 0 28px;
+  padding: 0;
+  place-items: center;
+  border: 0;
+  border-radius: 7px;
+  color: var(--text-tertiary);
+  background: transparent;
+  transition: background .15s ease, color .15s ease;
+}
+.dialog-close:hover { color: var(--text-primary); background: var(--surface-muted); }
+.dialog-message { margin: 14px 0 0; color: var(--text-secondary); font-size: 13px; line-height: 1.65; }
+.dialog-footer { display: flex; justify-content: flex-end; gap: 8px; margin-top: 20px; }
+.dialog-button { min-width: 84px; }
+.dialog-pop-enter-active, .dialog-pop-leave-active { transition: opacity .16s ease; }
+.dialog-pop-enter-active .dialog-card, .dialog-pop-leave-active .dialog-card { transition: transform .16s ease, opacity .16s ease; }
+.dialog-pop-enter-from, .dialog-pop-leave-to { opacity: 0; }
+.dialog-pop-enter-from .dialog-card, .dialog-pop-leave-to .dialog-card { transform: translateY(8px) scale(.98); }
+
 @media (max-width: 900px) {
   .app-window { min-width: 0; }
   .sidebar { flex-basis: 190px; }

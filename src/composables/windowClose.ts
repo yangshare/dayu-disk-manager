@@ -1,4 +1,4 @@
-import { ask } from '@tauri-apps/plugin-dialog'
+import { ask } from './dialog'
 
 /** 根据当前是否有扫描/迁移/恢复任务生成关闭确认文案。 */
 export function closeConfirmMessage(scanning: boolean, migrating: boolean, restoring = false): string {
@@ -13,7 +13,7 @@ export function closeConfirmMessage(scanning: boolean, migrating: boolean, resto
   return '确定要关闭大禹磁盘管理器吗？'
 }
 
-/** 弹出系统确认框：确认返回 true；弹窗失败时退回浏览器 confirm，仍失败则允许关闭避免窗口卡死。 */
+/** 弹出应用内确认框：确认返回 true；弹窗失败时退回浏览器 confirm，仍失败则允许关闭避免窗口卡死。 */
 export async function confirmClose(scanning: boolean, migrating: boolean, restoring = false): Promise<boolean> {
   const message = closeConfirmMessage(scanning, migrating, restoring)
   const busy = scanning || migrating || restoring

@@ -25,7 +25,10 @@ vi.mock('@tauri-apps/api/window', () => ({
     toggleMaximize: vi.fn(),
   }),
 }))
-vi.mock('@tauri-apps/plugin-dialog', () => ({ ask: mocks.ask }))
+vi.mock('./composables/dialog', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./composables/dialog')>()
+  return { ...actual, ask: mocks.ask }
+})
 vi.mock('vue-router', async () => {
   const { h } = await import('vue')
   return {
@@ -51,9 +54,16 @@ vi.mock('./ipc/events', () => ({
   onScanInvalidated: vi.fn(async () => () => {}),
   onScanPatched: vi.fn(async () => () => {}),
 }))
-vi.mock('./composables/useUpdater', () => ({
-  checkForUpdates: mocks.checkForUpdates,
-}))
+vi.mock('./composables/useUpdater', async () => {
+  const { ref } = await import('vue')
+  return {
+    checkForUpdates: mocks.checkForUpdates,
+    updateDialog: ref(null),
+    acceptUpdate: vi.fn(),
+    dismissUpdate: vi.fn(),
+    retryUpdate: vi.fn(),
+  }
+})
 
 import App from './App.vue'
 import { useScanStore } from './stores/scan'

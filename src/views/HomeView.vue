@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
-import { ask } from '@tauri-apps/plugin-dialog'
+import { ask } from '../composables/dialog'
 import { LoaderCircle, Sparkles, Square } from '@lucide/vue'
 import { useHomeStore } from '../stores/home'
 import { useScanStore } from '../stores/scan'
