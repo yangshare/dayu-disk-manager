@@ -10,6 +10,8 @@ const mocks = vi.hoisted(() => ({
   ask: vi.fn(),
   scanDrive: vi.fn(),
   checkForUpdates: vi.fn(),
+  push: vi.fn(),
+  routeName: 'home',
 }))
 
 vi.mock('@tauri-apps/api/core', () => ({ isTauri: () => true }))
@@ -24,14 +26,27 @@ vi.mock('@tauri-apps/api/window', () => ({
   }),
 }))
 vi.mock('@tauri-apps/plugin-dialog', () => ({ ask: mocks.ask }))
-vi.mock('vue-router', () => ({
-  RouterView: { name: 'RouterView', render: () => null },
-  RouterLink: { name: 'RouterLink', render: () => null },
-}))
+vi.mock('vue-router', async () => {
+  const { h } = await import('vue')
+  return {
+    RouterView: { name: 'RouterView', render: () => null },
+    RouterLink: {
+      name: 'RouterLink',
+      props: ['to'],
+      setup(_props: unknown, { slots }: { slots: { default?: () => unknown } }) {
+        return () => h('a', slots.default?.() as never)
+      },
+    },
+    useRoute: () => ({ name: mocks.routeName }),
+    useRouter: () => ({ push: mocks.push }),
+  }
+})
 vi.mock('./ipc/invoke', () => ({
   ipc: { scanDrive: mocks.scanDrive },
 }))
 vi.mock('./ipc/events', () => ({
+  onProgress: vi.fn(async () => () => {}),
+  onVssDegraded: vi.fn(async () => () => {}),
   onScanProgress: vi.fn(async () => () => {}),
   onScanInvalidated: vi.fn(async () => () => {}),
   onScanPatched: vi.fn(async () => () => {}),
@@ -60,6 +75,10 @@ beforeEach(async () => {
   mocks.checkForUpdates.mockReset().mockResolvedValue(undefined)
   mocks.destroy.mockReset().mockResolvedValue(undefined)
   mocks.close.mockReset().mockResolvedValue(undefined)
+  mocks.push.mockReset()
+  mocks.routeName = 'home'
+  const { advancedMode } = await import('./composables/advancedMode')
+  advancedMode.value = false
 })
 
 async function mountApp() {
@@ -150,5 +169,43 @@ describe('App 启动行为', () => {
   it('挂载后不自动发起扫描 IPC', async () => {
     await mountApp()
     expect(mocks.scanDrive).not.toHaveBeenCalled()
+  })
+})
+
+describe('App 简化模式导航', () => {
+  it('默认只显示一键腾空间，不显示高级导航', async () => {
+    const wrapper = await mountApp()
+    expect(wrapper.text()).toContain('一键腾空间')
+    expect(wrapper.text()).not.toContain('扫描分析')
+    expect(wrapper.text()).toContain('高级模式')
+  })
+
+  it('点击高级模式后显示原五项导航', async () => {
+    const wrapper = await mountApp()
+    await wrapper.get('[data-testid="toggle-advanced"]').trigger('click')
+    expect(wrapper.text()).toContain('扫描分析')
+    expect(wrapper.text()).toContain('软链接管理')
+    expect(wrapper.text()).toContain('操作历史')
+    expect(wrapper.text()).toContain('退出高级模式')
+  })
+
+  it('在高级页面退出高级模式时跳回首页', async () => {
+    mocks.routeName = 'scan'
+    const wrapper = await mountApp()
+    await wrapper.get('[data-testid="toggle-advanced"]').trigger('click')
+    await wrapper.get('[data-testid="toggle-advanced"]').trigger('click')
+    expect(mocks.push).toHaveBeenCalledWith('/home')
+  })
+
+  it('首页搬家进行中提示将中断迁移', async () => {
+    const { useHomeStore } = await import('./stores/home')
+    useHomeStore().phase = 'migrating'
+    await mountApp()
+    mocks.ask.mockResolvedValueOnce(false)
+    await closeHandler!(closeEvent())
+    expect(mocks.ask).toHaveBeenCalledWith(
+      '正在迁移中，关闭窗口将中断迁移。确定要关闭吗？',
+      expect.objectContaining({ kind: 'warning' }),
+    )
   })
 })

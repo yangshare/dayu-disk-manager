@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { onMounted, onUnmounted } from 'vue'
-import { RouterView, RouterLink } from 'vue-router'
+import { RouterView, RouterLink, useRoute, useRouter } from 'vue-router'
 import { isTauri } from '@tauri-apps/api/core'
 import { getCurrentWindow, type CloseRequestedEvent } from '@tauri-apps/api/window'
 import type { UnlistenFn } from '@tauri-apps/api/event'
@@ -10,12 +10,22 @@ import {
 } from '@lucide/vue'
 import { useScanStore } from './stores/scan'
 import { useMigrateStore } from './stores/migrate'
+import { useHomeStore } from './stores/home'
+import { advancedMode } from './composables/advancedMode'
 import { checkForUpdates } from './composables/useUpdater'
 import { confirmClose } from './composables/windowClose'
 
 const appWindow = isTauri() ? getCurrentWindow() : null
 const scanStore = useScanStore()
 const migrateStore = useMigrateStore()
+const homeStore = useHomeStore()
+const route = useRoute()
+const router = useRouter()
+
+function toggleAdvanced() {
+  advancedMode.value = !advancedMode.value
+  if (!advancedMode.value && route.name !== 'home') void router.push('/home')
+}
 
 let unlistenClose: UnlistenFn | undefined
 let closePromptOpen = false
@@ -25,7 +35,7 @@ async function handleCloseRequested(event: CloseRequestedEvent) {
   if (closePromptOpen) return
   closePromptOpen = true
   try {
-    const confirmed = await confirmClose(scanStore.loading, migrateStore.running)
+    const confirmed = await confirmClose(scanStore.loading, migrateStore.running || homeStore.migrating)
     if (confirmed) await appWindow?.destroy()
   } catch {
     // 关窗失败时保持窗口打开，避免静默丢失当前状态
@@ -95,15 +105,21 @@ async function closeWindow() {
         </div>
 
         <nav class="nav-list" aria-label="主导航">
-          <p class="nav-label">工作区</p>
-          <RouterLink to="/scan"><BarChart3 :size="17" /> <span>扫描分析</span></RouterLink>
-          <RouterLink to="/migrate"><FolderKanban :size="17" /> <span>迁移</span></RouterLink>
-          <RouterLink to="/links"><Link2 :size="17" /> <span>软链接管理</span></RouterLink>
-          <p class="nav-label nav-label-spaced">记录</p>
-          <RouterLink to="/history"><History :size="17" /> <span>操作历史</span></RouterLink>
-          <RouterLink to="/settings"><Settings :size="17" /> <span>设置</span></RouterLink>
+          <RouterLink to="/home"><Sparkles :size="17" /> <span>一键腾空间</span></RouterLink>
+          <template v-if="advancedMode">
+            <p class="nav-label nav-label-spaced">工作区</p>
+            <RouterLink to="/scan"><BarChart3 :size="17" /> <span>扫描分析</span></RouterLink>
+            <RouterLink to="/migrate"><FolderKanban :size="17" /> <span>迁移</span></RouterLink>
+            <RouterLink to="/links"><Link2 :size="17" /> <span>软链接管理</span></RouterLink>
+            <p class="nav-label nav-label-spaced">记录</p>
+            <RouterLink to="/history"><History :size="17" /> <span>操作历史</span></RouterLink>
+            <RouterLink to="/settings"><Settings :size="17" /> <span>设置</span></RouterLink>
+          </template>
         </nav>
 
+        <button class="advanced-toggle" data-testid="toggle-advanced" @click="toggleAdvanced">
+          {{ advancedMode ? '退出高级模式' : '高级模式' }}
+        </button>
         <div class="sidebar-footer">
           <ShieldCheck :size="15" />
           <span>本地运行 · 数据不上传</span>
