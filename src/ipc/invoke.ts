@@ -1,7 +1,7 @@
 import { invoke } from '@tauri-apps/api/core'
 import type {
   ScanMode, ScanDriveResult, ChildPage, RevealLevel, TreeNode,
-  Migration, LinkItem, HistoryEntry, Config, PrecheckReport,
+  Migration, LinkItem, HistoryEntry, Config, PrecheckReport, DriveSpace,
 } from './types'
 
 export const ipc = {
@@ -27,4 +27,5 @@ export const ipc = {
   saveConfig: (config: Config) => invoke<void>('save_config', { config }),
   exportHistory: () => invoke<string>('export_history'),
   getRecoveryAdvice: () => invoke<[string, string, string][]>('get_recovery_advice'),
+  listDrives: () => invoke<DriveSpace[]>('list_drives'),
 }

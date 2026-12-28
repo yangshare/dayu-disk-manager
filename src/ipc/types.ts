@@ -42,6 +42,16 @@ export interface HistoryEntry {
   durationSec: number
 }
 
+export interface DriveSpace {
+  letter: string
+  root: string
+  totalBytes: number
+  freeBytes: number
+  isSystem: boolean
+  isNtfs: boolean
+  isFixed: boolean
+}
+
 export interface Config {
   schemaVersion: number
   repository: string
