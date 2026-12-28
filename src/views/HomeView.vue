@@ -151,7 +151,7 @@ async function confirmUndo() {
       <button v-if="store.phase === 'idle'" class="button button-secondary" data-testid="home-retry" @click="retryAfterError">重试</button>
     </div>
 
-    <section v-if="store.phase === 'idle'" class="home-panel" data-testid="home-idle">
+    <section v-if="store.phase === 'idle'" class="home-panel home-panel-idle" data-testid="home-idle">
       <div class="capacity-card">
         <template v-if="store.cTotalBytes !== null && store.cFreeBytes !== null">
           <strong>C 盘已用 {{ formatSize(store.cTotalBytes - store.cFreeBytes) }} / 共 {{ formatSize(store.cTotalBytes) }}，只剩 {{ formatSize(store.cFreeBytes) }}</strong>
@@ -160,16 +160,18 @@ async function confirmUndo() {
         <strong v-else>暂时读不到 C 盘信息</strong>
       </div>
 
-      <div v-if="store.statusMessage" class="notice notice-success">{{ store.statusMessage }}</div>
+      <div class="home-idle-side">
+        <div v-if="store.statusMessage" class="notice notice-success">{{ store.statusMessage }}</div>
 
-      <button class="button button-primary button-large" data-testid="home-start" @click="store.startScan()">
-        <Sparkles :size="17" /> 一键给 C 盘腾空间
-      </button>
-      <p class="home-note">扫描只查看，不会改动任何文件</p>
-      <p class="home-note" data-testid="home-uac-hint">如果 Windows 弹出授权提示，请点“是”；点“否”也能用，只是慢一点</p>
+        <button class="button button-primary button-large" data-testid="home-start" @click="store.startScan()">
+          <Sparkles :size="17" /> 一键给 C 盘腾空间
+        </button>
+        <p class="home-note">扫描只查看，不会改动任何文件</p>
+        <p class="home-note" data-testid="home-uac-hint">如果 Windows 弹出授权提示，请点“是”；点“否”也能用，只是慢一点</p>
+      </div>
     </section>
 
-    <section v-else-if="store.phase === 'scanning'" class="home-panel" data-testid="home-scanning">
+    <section v-else-if="store.phase === 'scanning'" class="home-panel home-panel-center" data-testid="home-scanning">
       <div class="home-loading">
         <LoaderCircle :size="28" class="spinning" />
         <strong>正在看看 C 盘里哪些东西可以搬走…</strong>
@@ -193,31 +195,33 @@ async function confirmUndo() {
         </li>
       </ul>
 
-      <div v-if="store.targetCandidates.length > 0" class="home-target">
-        <label for="home-target-select">要搬到：</label>
-        <select id="home-target-select" data-testid="home-target" :value="store.selectedDrive ?? ''" @change="onTargetChange">
-          <option v-for="d in store.targetCandidates" :key="d.letter" :value="d.letter">
-            {{ d.letter }} 盘（还剩 {{ formatSize(d.freeBytes) }}）
-          </option>
-        </select>
-      </div>
-      <div v-else-if="store.drives.length === 0" class="notice notice-warn" data-testid="home-no-drives">
-        暂时读不到磁盘信息
-        <button class="button button-secondary" data-testid="home-retry-drives" @click="store.loadDrives()">重试读取磁盘</button>
-      </div>
-      <div v-else class="notice notice-warn" data-testid="home-no-target">
-        没有找到可以搬去的其他硬盘分区
-        <button class="button button-secondary" data-testid="home-go-settings" @click="goSettings">去设置</button>
-      </div>
+      <div class="home-review-bar">
+        <div v-if="store.targetCandidates.length > 0" class="home-target">
+          <label for="home-target-select">要搬到：</label>
+          <select id="home-target-select" data-testid="home-target" :value="store.selectedDrive ?? ''" @change="onTargetChange">
+            <option v-for="d in store.targetCandidates" :key="d.letter" :value="d.letter">
+              {{ d.letter }} 盘（还剩 {{ formatSize(d.freeBytes) }}）
+            </option>
+          </select>
+        </div>
+        <div v-else-if="store.drives.length === 0" class="notice notice-warn" data-testid="home-no-drives">
+          暂时读不到磁盘信息
+          <button class="button button-secondary" data-testid="home-retry-drives" @click="store.loadDrives()">重试读取磁盘</button>
+        </div>
+        <div v-else class="notice notice-warn" data-testid="home-no-target">
+          没有找到可以搬去的其他硬盘分区
+          <button class="button button-secondary" data-testid="home-go-settings" @click="goSettings">去设置</button>
+        </div>
 
-      <button
-        class="button button-primary button-large"
-        data-testid="home-migrate"
-        :disabled="store.checkedItems.length === 0 || !store.selectedDrive"
-        @click="store.startMigrate()"
-      >
-        一键搬家，腾出 {{ formatSize(store.checkedTotalBytes) }}
-      </button>
+        <button
+          class="button button-primary button-large"
+          data-testid="home-migrate"
+          :disabled="store.checkedItems.length === 0 || !store.selectedDrive"
+          @click="store.startMigrate()"
+        >
+          一键搬家，腾出 {{ formatSize(store.checkedTotalBytes) }}
+        </button>
+      </div>
       <p class="home-note" data-testid="home-uac-hint">如果 Windows 弹出授权提示，请点“是”；点“否”也能用，只是慢一点</p>
     </section>
 
@@ -231,7 +235,12 @@ async function confirmUndo() {
     </section>
 
     <section v-else-if="store.phase === 'migrating'" class="home-panel" data-testid="home-migrating">
-      <h3 class="home-heading">正在搬家：第 {{ store.currentIndex }}/{{ store.runTotal }} 个 · {{ currentName }}</h3>
+      <div class="home-migrate-head">
+        <h3 class="home-heading">正在搬家：第 {{ store.currentIndex }}/{{ store.runTotal }} 个 · {{ currentName }}</h3>
+        <button class="button button-secondary" data-testid="home-cancel" :disabled="store.cancelling" @click="confirmCancel">
+          <Square :size="14" /> 停止搬家
+        </button>
+      </div>
       <ol class="home-steps">
         <li
           v-for="(step, i) in HUMAN_STEPS"
@@ -246,9 +255,6 @@ async function confirmUndo() {
         <strong>{{ store.progress?.percent ?? 0 }}%</strong>
         <template v-if="transferText"> · {{ transferText }}</template>
       </p>
-      <button class="button button-secondary" data-testid="home-cancel" :disabled="store.cancelling" @click="confirmCancel">
-        <Square :size="14" /> 停止搬家
-      </button>
     </section>
 
     <section v-else-if="store.phase === 'done'" class="home-panel" data-testid="home-result">
@@ -312,32 +318,44 @@ async function confirmUndo() {
 </template>
 
 <style scoped>
-.home-panel { display: flex; flex-direction: column; align-items: flex-start; gap: 14px; max-width: 760px; padding: 22px 24px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); }
-.capacity-card { display: flex; flex-direction: column; gap: 10px; width: 100%; }
+.home-panel { display: flex; flex-direction: column; align-items: flex-start; gap: 14px; width: 100%; padding: 22px 24px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); }
+.home-panel-idle { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(260px, 1fr); align-items: center; gap: 20px 32px; }
+.home-idle-side { display: flex; flex-direction: column; align-items: flex-start; gap: 10px; min-width: 0; }
+.home-panel-center { align-items: center; text-align: center; }
+.capacity-card { display: flex; flex-direction: column; gap: 10px; width: 100%; min-width: 0; }
 .capacity-card strong { color: var(--text-primary); font-size: 15px; }
-.capacity-bar { height: 8px; overflow: hidden; border-radius: 4px; background: #e9e9ed; }
+.capacity-bar { width: 100%; height: 8px; overflow: hidden; border-radius: 4px; background: #e9e9ed; }
 .capacity-fill { height: 100%; border-radius: inherit; background: var(--accent); transition: width .3s ease; }
 .home-note { margin: 0; color: var(--text-tertiary); font-size: 12px; line-height: 1.5; }
-.home-loading { display: flex; flex-direction: column; align-items: center; gap: 8px; width: 100%; padding: 26px 0; color: var(--accent); text-align: center; }
+.home-loading { display: flex; flex-direction: column; align-items: center; gap: 8px; width: 100%; padding: 26px 0 10px; color: var(--accent); text-align: center; }
 .home-loading strong { color: var(--text-primary); font-size: 14px; }
 .home-heading { margin: 0; color: var(--text-primary); font-size: 15px; }
-.home-list { display: flex; flex-direction: column; gap: 8px; width: 100%; margin: 0; padding: 0; list-style: none; }
-.home-item { padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface-soft); }
-.home-item-label { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; cursor: pointer; }
+.home-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(300px, 100%), 1fr)); gap: 8px; width: 100%; margin: 0; padding: 0; list-style: none; }
+.home-item { min-width: 0; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface-soft); }
+.home-item-label { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; cursor: pointer; }
 .home-item-name { color: var(--text-primary); font-size: 13px; }
-.home-target { display: flex; align-items: center; gap: 8px; color: var(--text-secondary); font-size: 13px; }
+.home-target { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; color: var(--text-secondary); font-size: 13px; }
 .home-target select { min-height: 34px; padding: 0 10px; border: 1px solid var(--line); border-radius: 7px; background: white; }
-.home-actions { display: flex; gap: 8px; }
+.home-review-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px 16px; width: 100%; }
+.home-review-bar .notice { flex: 0 1 auto; }
+.home-review-bar > .button { margin-left: auto; }
+.home-migrate-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 16px; width: 100%; }
+.home-migrate-head .home-heading { flex: 1 1 240px; min-width: 0; }
+.home-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .home-empty { align-items: center; text-align: center; padding: 46px 24px; }
+.home-empty .home-note { max-width: 460px; }
 .home-steps { display: flex; flex-wrap: wrap; gap: 8px; margin: 0; padding: 0; list-style: none; }
 .home-steps li { padding: 4px 10px; border-radius: 999px; background: var(--surface-muted); color: var(--text-tertiary); font-size: 12px; }
 .home-steps li.done { color: #18794e; background: #e8f8ef; }
 .home-steps li.current { color: var(--accent-dark); background: #e2efff; font-weight: 650; }
 .home-fail { color: #b42318; font-size: 12px; }
 .home-error { display: inline-flex; align-items: center; gap: 8px; margin-bottom: 14px; }
-.home-recycle { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; padding: 10px 12px; border: 1px solid #f0d9a8; border-radius: 8px; background: #fff8e6; }
+.home-recycle { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; width: 100%; max-width: 680px; padding: 10px 12px; border: 1px solid #f0d9a8; border-radius: 8px; background: #fff8e6; }
 .notice-success { color: #18794e; background: #edf9f2; border: 1px solid #c9efd9; }
 .notice-warn { color: #a96800; background: #fff3d8; border: 1px solid #f0d9a8; display: inline-flex; align-items: center; gap: 8px; }
 .spinning { animation: spin 1s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
+@media (max-width: 900px) {
+  .home-panel-idle { grid-template-columns: 1fr; align-items: stretch; }
+}
 </style>
