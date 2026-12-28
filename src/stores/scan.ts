@@ -12,6 +12,19 @@ import { logger } from '../ipc/log'
 
 const PAGE_SIZE = 200
 
+let autoRescanBlocked = false
+let resumeAutoRescan: (() => void) | null = null
+
+/** 迁移/还原进行中暂停后台自动重扫；解除后若仍有待重扫则补做。 */
+export function setAutoRescanBlocked(blocked: boolean) {
+  autoRescanBlocked = blocked
+  if (!blocked) {
+    const resume = resumeAutoRescan
+    resumeAutoRescan = null
+    resume?.()
+  }
+}
+
 function failureDescription(reason: FastScanFailure): string {
   switch (reason.kind) {
     case 'unsupported_filesystem':
@@ -173,8 +186,12 @@ export const useScanStore = defineStore('scan', () => {
     queueMicrotask(() => {
       autoRescanScheduled.value = false
       if (!pendingAutoRescan.value || loading.value) return
+      if (autoRescanBlocked) {
+        resumeAutoRescan = () => { scheduleAutoRescan() }
+        return
+      }
       pendingAutoRescan.value = false
-      void scan('mft')
+      void scan('mft', { silentFallback: true })
     })
   }
 

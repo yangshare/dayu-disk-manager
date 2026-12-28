@@ -5,13 +5,26 @@ import { createPinia, setActivePinia } from 'pinia'
 import { useHomeStore } from './home'
 import type { Config, DriveSpace, TreeNode } from '../ipc/types'
 
-const scanMock = vi.hoisted(() => ({
-  loading: false,
-  error: null as string | null,
-  recommended: [] as TreeNode[],
-  scan: vi.fn(),
-  cancelScan: vi.fn(),
-}))
+const scanMock = vi.hoisted(() => {
+  const listeners = new Set<() => void>()
+  let loading = false
+  return {
+    error: null as string | null,
+    recommended: [] as TreeNode[],
+    scan: vi.fn(),
+    cancelScan: vi.fn(),
+    setAutoRescanBlocked: vi.fn(),
+    get loading() { return loading },
+    set loading(value: boolean) {
+      loading = value
+      listeners.forEach((cb) => cb())
+    },
+    $subscribe(cb: () => void) {
+      listeners.add(cb)
+      return () => { listeners.delete(cb) }
+    },
+  }
+})
 
 const mocks = vi.hoisted(() => ({
   listDrives: vi.fn(),
@@ -46,7 +59,10 @@ vi.mock('../ipc/events', () => ({
   onProgress: mocks.onProgress,
   onVssDegraded: mocks.onVssDegraded,
 }))
-vi.mock('./scan', () => ({ useScanStore: () => scanMock }))
+vi.mock('./scan', () => ({
+  useScanStore: () => scanMock,
+  setAutoRescanBlocked: scanMock.setAutoRescanBlocked,
+}))
 
 const GB = 1024 ** 3
 
@@ -86,6 +102,7 @@ beforeEach(() => {
   scanMock.recommended = []
   scanMock.scan.mockReset().mockResolvedValue(undefined)
   scanMock.cancelScan.mockReset().mockResolvedValue(true)
+  scanMock.setAutoRescanBlocked.mockReset()
   mocks.listDrives.mockReset().mockResolvedValue([
     drive('C', 132 * GB, { totalBytes: 512 * GB }),
     drive('D', 210 * GB),
@@ -436,5 +453,127 @@ describe('home store 搬家、取消与恢复原状', () => {
     expect(store.phase).toBe('done')
     expect(store.undoFailures).toHaveLength(1)
     expect(store.undoFailures[0]).toContain('找不到这条搬移记录，请到高级模式处理')
+  })
+})
+
+describe('home store 次要项修复', () => {
+  it('停止扫描立即回到 idle，不等后台扫描结束', async () => {
+    let resolveScan: () => void = () => {}
+    scanMock.scan.mockReturnValueOnce(new Promise<void>((resolve) => { resolveScan = resolve }))
+    scanMock.recommended = [treeNode('C:\\wechat', { matchedPreset: 'wechat', autoMigrate: true })]
+    const store = useHomeStore()
+
+    const pending = store.startScan()
+    await Promise.resolve()
+    await store.cancelScan()
+    expect(store.phase).toBe('idle')
+    resolveScan()
+    await pending
+    expect(store.phase).toBe('idle')
+    expect(store.items).toEqual([])
+  })
+
+  it('扫描结果返回后在读取配置期间取消，不会进入清单页', async () => {
+    let resolveConfig: (cfg: Config) => void = () => {}
+    mocks.getConfig.mockReset()
+      .mockResolvedValueOnce(config())
+      .mockReturnValueOnce(new Promise<Config>((resolve) => { resolveConfig = resolve }))
+    scanMock.recommended = [treeNode('C:\\wechat', { matchedPreset: 'wechat', autoMigrate: true })]
+    const store = useHomeStore()
+    await store.loadDrives()
+
+    const pending = store.startScan()
+    await flushPromises()
+    await store.cancelScan()
+    resolveConfig(config())
+    await pending
+
+    expect(store.phase).toBe('idle')
+    expect(store.items).toEqual([])
+  })
+
+  it('扫描进行中再点开始会复用进行中的扫描结果，不重复启动', async () => {
+    scanMock.loading = true
+    scanMock.recommended = [treeNode('C:\\wechat', { sizeBytes: 300, matchedPreset: 'wechat', autoMigrate: true })]
+    const store = useHomeStore()
+
+    const pending = store.startScan()
+    await flushPromises()
+    scanMock.loading = false
+    await pending
+
+    expect(scanMock.scan).not.toHaveBeenCalled()
+    expect(store.phase).toBe('review')
+    expect(store.items).toHaveLength(1)
+  })
+
+  it('复用进行中扫描期间取消，等待结束后仍在 idle', async () => {
+    scanMock.loading = true
+    scanMock.recommended = [treeNode('C:\\wechat', { matchedPreset: 'wechat', autoMigrate: true })]
+    const store = useHomeStore()
+
+    const pending = store.startScan()
+    await flushPromises()
+    await store.cancelScan()
+    expect(store.phase).toBe('idle')
+    scanMock.loading = false
+    await pending
+    expect(store.phase).toBe('idle')
+    expect(store.items).toEqual([])
+  })
+
+  it('loadDrives 失败记录 driveError，成功读取后清空', async () => {
+    mocks.listDrives.mockRejectedValueOnce(new Error('Win32 错误: 仅支持 Windows'))
+    const store = useHomeStore()
+    await store.loadDrives()
+    expect(store.driveError).toBe('出了点问题，请再试一次')
+    expect(store.selectedDrive).toBeNull()
+
+    await store.loadDrives()
+    expect(store.driveError).toBeNull()
+    expect(store.selectedDrive).toBe('D')
+  })
+
+  it('getConfig 读取失败时仍保留已读到的盘容量并退回剩余最大盘', async () => {
+    mocks.getConfig.mockRejectedValueOnce(new Error('store 错误: 配置损坏'))
+    const store = useHomeStore()
+    await store.loadDrives()
+
+    expect(store.cFreeBytes).toBe(132 * GB)
+    expect(store.cTotalBytes).toBe(512 * GB)
+    expect(store.driveError).toBe('出了点问题，请再试一次')
+    expect(store.selectedDrive).toBe('E')
+  })
+
+  it('慢返回的 loadDrives 不会覆盖用户刚选好的目标盘', async () => {
+    const store = useHomeStore()
+    await store.loadDrives()
+    expect(store.selectedDrive).toBe('D')
+    let resolveSlow: (list: DriveSpace[]) => void = () => {}
+    mocks.listDrives.mockReturnValueOnce(new Promise((resolve) => { resolveSlow = resolve }))
+    const slow = store.loadDrives()
+    await flushPromises()
+    await store.selectDrive('E')
+    resolveSlow([
+      drive('C', 132 * GB, { totalBytes: 512 * GB }),
+      drive('D', 210 * GB),
+      drive('E', 900 * GB),
+    ])
+    await slow
+
+    expect(store.selectedDrive).toBe('E')
+  })
+
+  it('搬家与恢复原状期间暂停后台自动重扫，结束后恢复', async () => {
+    scanMock.recommended = [treeNode('C:\\wechat', { sizeBytes: 300, matchedPreset: 'wechat', autoMigrate: true })]
+    const store = useHomeStore()
+    await store.loadDrives()
+    await store.startScan()
+    await store.startMigrate()
+    expect(scanMock.setAutoRescanBlocked.mock.calls).toEqual([[true], [false]])
+
+    scanMock.setAutoRescanBlocked.mockClear()
+    await store.undo()
+    expect(scanMock.setAutoRescanBlocked.mock.calls).toEqual([[true], [false]])
   })
 })

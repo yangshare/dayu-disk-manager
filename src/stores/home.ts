@@ -4,7 +4,7 @@ import { ipc } from '../ipc/invoke'
 import { onProgress, onVssDegraded } from '../ipc/events'
 import type { DriveSpace, PrecheckReport, ProgressEvent } from '../ipc/types'
 import { humanizeError } from '../ipc/humanize'
-import { useScanStore } from './scan'
+import { setAutoRescanBlocked, useScanStore } from './scan'
 
 export type HomePhase = 'idle' | 'scanning' | 'review' | 'migrating' | 'done'
 export type HomeItemStatus = 'pending' | 'running' | 'ok' | 'restored' | 'failed' | 'cancelled'
@@ -52,10 +52,12 @@ export const useHomeStore = defineStore('home', () => {
   const undoing = ref(false)
   const undoFailures = ref<string[]>([])
   const error = ref<string | null>(null)
+  const driveError = ref<string | null>(null)
   const statusMessage = ref<string | null>(null)
   const currentIndex = ref(0)
   const runTotal = ref(0)
-  const scanCancelled = ref(false)
+  let scanRunId = 0
+  let driveRequestSeq = 0
 
   const targetCandidates = computed(() =>
     drives.value.filter((d) => d.isFixed && d.isNtfs && !d.isSystem && d.freeBytes > 0))
@@ -66,30 +68,55 @@ export const useHomeStore = defineStore('home', () => {
     checkedItems.value.reduce((sum, i) => sum + i.sizeBytes, 0))
   const migrating = computed(() => phase.value === 'migrating')
 
+  function applyDriveBasics(list: DriveSpace[]) {
+    drives.value = list
+    const system = list.find((d) => d.isSystem) ?? list.find((d) => d.letter === 'C')
+    cFreeBytes.value = system ? system.freeBytes : null
+    cTotalBytes.value = system ? system.totalBytes : null
+  }
+
+  function pickLargestFreeCandidate(): string | null {
+    const byFree = [...targetCandidates.value].sort((a, b) => b.freeBytes - a.freeBytes)[0]
+    return byFree?.letter ?? null
+  }
+
   async function loadDrives() {
+    const seq = ++driveRequestSeq
+    let list: DriveSpace[]
     try {
-      const [list, cfg] = await Promise.all([ipc.listDrives(), ipc.getConfig()])
-      drives.value = list
-      const system = list.find((d) => d.isSystem) ?? list.find((d) => d.letter === 'C')
-      cFreeBytes.value = system ? system.freeBytes : null
-      cTotalBytes.value = system ? system.totalBytes : null
+      list = await ipc.listDrives()
+    } catch (e) {
+      if (seq === driveRequestSeq) {
+        drives.value = []
+        cFreeBytes.value = null
+        cTotalBytes.value = null
+        selectedDrive.value = null
+        driveError.value = humanizeError(e)
+      }
+      return
+    }
+    if (seq !== driveRequestSeq) return
+    applyDriveBasics(list)
+    try {
+      const cfg = await ipc.getConfig()
+      if (seq !== driveRequestSeq) return
+      driveError.value = null
       const candidates = targetCandidates.value
       const repo = cfg.repository.trim()
       const repoLetter = /^[A-Za-z]:/.test(repo) ? repo[0]!.toUpperCase() : null
       const byRepo = candidates.find((d) => d.letter === repoLetter)
-      const byFree = [...candidates].sort((a, b) => b.freeBytes - a.freeBytes)[0]
-      selectedDrive.value = (byRepo ?? byFree)?.letter ?? null
+      selectedDrive.value = byRepo?.letter ?? pickLargestFreeCandidate()
     } catch (e) {
-      drives.value = []
-      cFreeBytes.value = null
-      cTotalBytes.value = null
-      selectedDrive.value = null
-      error.value = humanizeError(e)
+      if (seq !== driveRequestSeq) return
+      driveError.value = humanizeError(e)
+      const stillValid = targetCandidates.value.some((d) => d.letter === selectedDrive.value)
+      if (!stillValid) selectedDrive.value = pickLargestFreeCandidate()
     }
   }
 
   async function selectDrive(letter: string) {
     if (!targetCandidates.value.some((d) => d.letter === letter)) return
+    driveRequestSeq += 1
     const previous = selectedDrive.value
     selectedDrive.value = letter
     error.value = null
@@ -104,10 +131,11 @@ export const useHomeStore = defineStore('home', () => {
 
   async function startScan() {
     if (phase.value === 'scanning' || phase.value === 'migrating') return
+    const runId = ++scanRunId
+    const isCurrent = () => runId === scanRunId && phase.value === 'scanning'
     phase.value = 'scanning'
     error.value = null
     statusMessage.value = null
-    scanCancelled.value = false
     const scan = useScanStore()
     try {
       if (scan.loading) {
@@ -126,17 +154,14 @@ export const useHomeStore = defineStore('home', () => {
       } else {
         await scan.scan('auto', { silentFallback: true })
       }
-      if (scanCancelled.value) {
-        scanCancelled.value = false
-        phase.value = 'idle'
-        return
-      }
+      if (!isCurrent()) return
       if (scan.error) {
         error.value = humanizeError(scan.error)
         phase.value = 'idle'
         return
       }
       const cfg = await ipc.getConfig()
+      if (!isCurrent()) return
       const presetById = new Map(cfg.presets.map((p) => [p.id, p]))
       items.value = scan.recommended
         .filter((n) => n.autoMigrate)
@@ -158,6 +183,7 @@ export const useHomeStore = defineStore('home', () => {
         .sort((a, b) => b.sizeBytes - a.sizeBytes)
       phase.value = 'review'
     } catch (e) {
+      if (!isCurrent()) return
       error.value = humanizeError(e)
       phase.value = 'idle'
     }
@@ -165,7 +191,8 @@ export const useHomeStore = defineStore('home', () => {
 
   async function cancelScan() {
     if (phase.value !== 'scanning') return
-    scanCancelled.value = true
+    scanRunId += 1
+    phase.value = 'idle'
     try {
       await useScanStore().cancelScan()
     } catch (e) {
@@ -200,6 +227,7 @@ export const useHomeStore = defineStore('home', () => {
     error.value = null
     if (!(await ensureRepositoryForSelectedDrive())) return
     cFreeBefore.value = cFreeBytes.value
+    setAutoRescanBlocked(true)
     phase.value = 'migrating'
     cancelling.value = false
     freedBytes.value = 0
@@ -298,6 +326,7 @@ export const useHomeStore = defineStore('home', () => {
       progress.value = null
       phase.value = 'done'
       await loadDrives()
+      setAutoRescanBlocked(false)
     }
   }
 
@@ -316,6 +345,7 @@ export const useHomeStore = defineStore('home', () => {
     if (undoing.value) return
     undoing.value = true
     undoFailures.value = []
+    setAutoRescanBlocked(true)
     const okItems = items.value.filter((i) => i.status === 'ok' && i.migrationId)
     try {
       for (const item of okItems) {
@@ -332,6 +362,7 @@ export const useHomeStore = defineStore('home', () => {
         statusMessage.value = '已恢复原状'
       }
     } finally {
+      setAutoRescanBlocked(false)
       undoing.value = false
     }
   }
@@ -362,7 +393,7 @@ export const useHomeStore = defineStore('home', () => {
   return {
     phase, drives, selectedDrive, items, currentPath, progress, cancelling,
     freedBytes, cFreeBytes, cFreeBefore, cTotalBytes, vssDegraded, needsRecovery, undoing,
-    undoFailures, error, statusMessage, currentIndex, runTotal,
+    undoFailures, error, driveError, statusMessage, currentIndex, runTotal,
     targetCandidates, selectedTarget, checkedItems, checkedTotalBytes, migrating,
     loadDrives, selectDrive, startScan, cancelScan, toggleItem,
     startMigrate, cancelMigrate, undo, openRecycleBin, reset,

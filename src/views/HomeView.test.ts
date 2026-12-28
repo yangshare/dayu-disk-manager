@@ -131,6 +131,33 @@ describe('HomeView 首页与清单', () => {
     await flushPromises()
     await wrapper.findAll('[data-testid="home-item"] input[type="checkbox"]')[0]!.setValue(false)
     expect(wrapper.get('[data-testid="home-migrate"]').text()).toContain('腾出 8.0 GB')
+    expect(wrapper.text()).toContain('发现 2 个可以搬走的目录，共 40.0 GB')
+  })
+
+  it('停止扫描进行中禁用停止按钮', async () => {
+    let resolveScan: (v: ScanDriveResult) => void = () => {}
+    mocks.scanDrive.mockReturnValueOnce(new Promise((resolve) => { resolveScan = resolve }))
+    const wrapper = mount(HomeView)
+    await flushPromises()
+    await wrapper.get('[data-testid="home-start"]').trigger('click')
+    await flushPromises()
+    const { useScanStore } = await import('../stores/scan')
+    useScanStore().cancelling = true
+    await flushPromises()
+    expect(wrapper.get('[data-testid="home-scan-cancel"]').attributes('disabled')).toBeDefined()
+    resolveScan({ kind: 'complete', snapshot })
+    await flushPromises()
+  })
+
+  it('盘信息读取失败时点重试只重新读取盘信息，不启动扫描', async () => {
+    mocks.listDrives.mockRejectedValueOnce(new Error('Win32 错误: 仅支持 Windows'))
+    const wrapper = mount(HomeView)
+    await flushPromises()
+    expect(wrapper.text()).toContain('暂时读不到 C 盘信息')
+    await wrapper.get('[data-testid="home-retry"]').trigger('click')
+    await flushPromises()
+    expect(mocks.scanDrive).not.toHaveBeenCalled()
+    expect(wrapper.text()).toContain('C 盘已用 380.0 GB / 共 512.0 GB，只剩 132.0 GB')
   })
 
   it('扫描中显示人话文案、已用时与停止按钮，确认后回到空闲页', async () => {
@@ -324,6 +351,37 @@ describe('HomeView 搬家、完成与恢复原状', () => {
     await flushPromises()
 
     expect(wrapper.get('[data-testid="home-done"]').attributes('disabled')).toBeDefined()
+  })
+
+  it('统计阶段没有总大小时显示正在清点文件而不是 X / X', async () => {
+    let progressHandler: ((event: { taskId: string; stage: string; percent: number; message: string; transfer?: { phase: string; completedBytes: number; totalBytes?: number; completedFiles: number; totalFiles?: number } }) => void) | null = null
+    mocks.onProgress.mockImplementation(async (cb: typeof progressHandler) => { progressHandler = cb; return vi.fn() })
+    let resolveMigrate: (v: { id: string; status: string }) => void = () => {}
+    mocks.startMigrate.mockReturnValueOnce(new Promise((resolve) => { resolveMigrate = resolve }))
+    const wrapper = await toReview()
+    await wrapper.get('[data-testid="home-migrate"]').trigger('click')
+    await flushPromises()
+    const calls = mocks.startMigrate.mock.calls
+    const migrationId = calls[calls.length - 1]![0] as string
+    progressHandler!({
+      taskId: `task-${migrationId}`, stage: 'copying', percent: 0, message: '统计中',
+      transfer: { phase: 'preparing', completedBytes: 12 * GB, completedFiles: 3 },
+    })
+    await flushPromises()
+    expect(wrapper.text()).toContain('正在清点文件（已找到 12.0 GB）')
+    expect(wrapper.text()).not.toContain('/ 12.0 GB')
+    resolveMigrate({ id: 'm-1', status: 'active' })
+    await flushPromises()
+  })
+
+  it('全部没搬成时不显示成功标记', async () => {
+    mocks.precheckMigrate.mockResolvedValue({ ok: false, warnings: [], blockers: ['目标盘空间不足：需要约 34.5 GB（含余量），目标盘只剩 12.1 GB'], sourceSizeBytes: 1024, targetFreeBytes: 100, vssAvailable: true })
+    const wrapper = await toReview()
+    await wrapper.get('[data-testid="home-migrate"]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('这次没有搬走目录')
+    expect(wrapper.text()).not.toContain('✅')
   })
 
   it('首页各阶段不出现技术术语', async () => {

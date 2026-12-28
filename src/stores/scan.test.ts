@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
-import { useScanStore } from './scan'
+import { setAutoRescanBlocked, useScanStore } from './scan'
 import type {
   ChildPage, ScanDriveResult, ScanInvalidatedEvent, ScanPatchedEvent, ScanSnapshot, TreeNode,
 } from '../ipc/types'
@@ -104,6 +104,7 @@ beforeEach(() => {
   })
   invalidationHandler = undefined
   patchedHandler = undefined
+  setAutoRescanBlocked(false)
   vi.stubGlobal('confirm', vi.fn(() => true))
 })
 
@@ -233,6 +234,46 @@ describe('失效与异步分页', () => {
     expect(mocks.scanDrive).toHaveBeenLastCalledWith('mft')
     expect(store.scanId).toBe('rescanned')
     expect(store.invalidated).toBe(false)
+  })
+
+  it('自动重扫遇到快速扫描不可用时静默降级，不弹技术确认框', async () => {
+    const store = useScanStore()
+    await store.scan('mft')
+    mocks.scanDrive.mockReset()
+      .mockResolvedValueOnce({
+        kind: 'fast_scan_unavailable',
+        reason: { kind: 'unsupported_filesystem', actual: 'fat32' },
+      })
+      .mockResolvedValueOnce(complete('fs', 'filesystem'))
+
+    invalidationHandler!({ reason: 'migrated', autoRescan: true })
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    await new Promise((resolve) => setTimeout(resolve, 0))
+
+    expect(globalThis.confirm).not.toHaveBeenCalled()
+    expect(mocks.scanDrive).toHaveBeenNthCalledWith(1, 'mft')
+    expect(mocks.scanDrive).toHaveBeenNthCalledWith(2, 'filesystem')
+    expect(store.source).toBe('filesystem')
+  })
+
+  it('暂停后台自动重扫时延后到解除后补扫', async () => {
+    setAutoRescanBlocked(true)
+    const store = useScanStore()
+    await store.scan('mft')
+    mocks.scanDrive.mockClear()
+    mocks.scanDrive.mockResolvedValueOnce(complete('rescanned'))
+
+    invalidationHandler!({ reason: 'migrated', autoRescan: true })
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(mocks.scanDrive).not.toHaveBeenCalled()
+
+    setAutoRescanBlocked(false)
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(mocks.scanDrive).toHaveBeenCalledWith('mft')
+    expect(store.scanId).toBe('rescanned')
   })
 
   it('filesystem 失效不自动重扫且进入 invalidated 空态', async () => {

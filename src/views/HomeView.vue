@@ -58,6 +58,22 @@ async function confirmCancelScan() {
   if (ok) await store.cancelScan()
 }
 
+function retryAfterError() {
+  if (store.driveError && !store.error) void store.loadDrives()
+  else void store.startScan()
+}
+
+const itemsTotalBytes = computed(() => store.items.reduce((sum, i) => sum + i.sizeBytes, 0))
+
+const transferText = computed(() => {
+  const t = store.progress?.transfer
+  if (!t) return null
+  if (t.totalBytes !== undefined) {
+    return `已处理 ${formatSize(t.completedBytes)} / ${formatSize(t.totalBytes)}`
+  }
+  return `正在清点文件（已找到 ${formatSize(t.completedBytes)}）`
+})
+
 function onTargetChange(event: Event) {
   const value = (event.target as HTMLSelectElement).value
   void store.selectDrive(value)
@@ -130,9 +146,9 @@ async function confirmUndo() {
       </div>
     </header>
 
-    <div v-if="store.error" class="notice notice-error home-error" data-testid="home-error">
-      {{ store.error }}
-      <button v-if="store.phase === 'idle'" class="button button-secondary" data-testid="home-retry" @click="store.startScan()">重试</button>
+    <div v-if="store.error || store.driveError" class="notice notice-error home-error" data-testid="home-error">
+      {{ store.error ?? store.driveError }}
+      <button v-if="store.phase === 'idle'" class="button button-secondary" data-testid="home-retry" @click="retryAfterError">重试</button>
     </div>
 
     <section v-if="store.phase === 'idle'" class="home-panel" data-testid="home-idle">
@@ -159,13 +175,13 @@ async function confirmUndo() {
         <strong>正在看看 C 盘里哪些东西可以搬走…</strong>
         <span class="home-note">已用时 {{ elapsedText }}</span>
       </div>
-      <button class="button button-secondary" data-testid="home-scan-cancel" @click="confirmCancelScan">
+      <button class="button button-secondary" data-testid="home-scan-cancel" :disabled="scanStore.cancelling" @click="confirmCancelScan">
         <Square :size="14" /> 停止扫描
       </button>
     </section>
 
     <section v-else-if="store.phase === 'review' && store.items.length > 0" class="home-panel" data-testid="home-review">
-      <h3 class="home-heading">发现 {{ store.items.length }} 个可以搬走的目录，共 {{ formatSize(store.checkedTotalBytes) }}</h3>
+      <h3 class="home-heading">发现 {{ store.items.length }} 个可以搬走的目录，共 {{ formatSize(itemsTotalBytes) }}</h3>
       <ul class="home-list">
         <li v-for="item in store.items" :key="item.path" class="home-item" data-testid="home-item">
           <label class="home-item-label">
@@ -228,9 +244,7 @@ async function confirmUndo() {
       <div class="capacity-bar"><div class="capacity-fill" :style="{ width: `${store.progress?.percent ?? 0}%` }" /></div>
       <p class="home-note">
         <strong>{{ store.progress?.percent ?? 0 }}%</strong>
-        <template v-if="store.progress?.transfer">
-          · 已处理 {{ formatSize(store.progress.transfer.completedBytes) }} / {{ formatSize(store.progress.transfer.totalBytes ?? store.progress.transfer.completedBytes) }}
-        </template>
+        <template v-if="transferText"> · {{ transferText }}</template>
       </p>
       <button class="button button-secondary" data-testid="home-cancel" :disabled="store.cancelling" @click="confirmCancel">
         <Square :size="14" /> 停止搬家
@@ -238,7 +252,11 @@ async function confirmUndo() {
     </section>
 
     <section v-else-if="store.phase === 'done'" class="home-panel" data-testid="home-result">
-      <h3 class="home-heading">✅ 已搬到新盘 {{ formatSize(store.freedBytes) }}</h3>
+      <h3 class="home-heading" data-testid="home-result-title">
+        <template v-if="store.freedBytes > 0">✅ 已搬到新盘 {{ formatSize(store.freedBytes) }}</template>
+        <template v-else-if="okItems.length > 0">已搬到新盘，但原位置的旧文件还没清理，C 盘暂时没省出空间</template>
+        <template v-else>这次没有搬走目录</template>
+      </h3>
       <p class="home-note" data-testid="home-c-free">
         <template v-if="store.cFreeBytes !== null">
           C 盘现在剩 {{ formatSize(store.cFreeBytes) }}<template v-if="store.cFreeBefore !== null">（搬之前剩 {{ formatSize(store.cFreeBefore) }}）</template>
