@@ -67,6 +67,21 @@ fn safety_margin(src_size: u64) -> u64 {
     src_size / 10 + 100 * 1024 * 1024
 }
 
+/// 把字节数格式化为人类可读单位（B/KB/MB/GB/TB，保留一位小数）。
+pub fn format_bytes(bytes: u64) -> String {
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let units = ["KB", "MB", "GB", "TB"];
+    let mut value = bytes as f64 / 1024.0;
+    let mut index = 0;
+    while value >= 1024.0 && index < units.len() - 1 {
+        value /= 1024.0;
+        index += 1;
+    }
+    format!("{value:.1} {}", units[index])
+}
+
 fn migration_blocks_new_source(status: &MigrationStatus) -> bool {
     !matches!(status, MigrationStatus::TargetPendingDelete)
 }
@@ -182,8 +197,9 @@ pub fn precheck(
     let need = src_size.saturating_add(safety_margin(src_size));
     if free < need {
         blockers.push(format!(
-            "目标盘空间不足：需 {} 字节（含安全余量），实有 {}",
-            need, free
+            "目标盘空间不足：需要约 {}（含余量），目标盘只剩 {}",
+            format_bytes(need),
+            format_bytes(free)
         ));
     }
 
@@ -431,6 +447,7 @@ mod tests {
         );
         assert!(!report.ok);
         assert!(report.blockers.iter().any(|b| b.contains("空间")));
+        assert!(report.blockers.iter().any(|b| b.contains("需要约 1.1 GB") && b.contains("只剩 97.7 KB")), "blockers: {:?}", report.blockers);
     }
 
     #[test]
@@ -646,5 +663,15 @@ mod tests {
             "未找到常见进程，列表前若干：{:?}",
             names.iter().take(10).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn format_bytes_uses_human_units() {
+        assert_eq!(format_bytes(0), "0 B");
+        assert_eq!(format_bytes(1023), "1023 B");
+        assert_eq!(format_bytes(1024), "1.0 KB");
+        assert_eq!(format_bytes(1024 * 1024), "1.0 MB");
+        assert_eq!(format_bytes(5 * 1024 * 1024 * 1024), "5.0 GB");
+        assert_eq!(format_bytes(2 * 1024u64.pow(4)), "2.0 TB");
     }
 }
