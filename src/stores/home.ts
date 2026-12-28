@@ -1,0 +1,214 @@
+import { computed, ref } from 'vue'
+import { defineStore } from 'pinia'
+import { ipc } from '../ipc/invoke'
+import type { DriveSpace, ProgressEvent } from '../ipc/types'
+import { humanizeError } from '../ipc/humanize'
+import { useScanStore } from './scan'
+
+export type HomePhase = 'idle' | 'scanning' | 'review' | 'migrating' | 'done'
+export type HomeItemStatus = 'pending' | 'running' | 'ok' | 'failed' | 'cancelled'
+
+export interface HomeItem {
+  path: string
+  presetId: string | null
+  name: string
+  sizeBytes: number
+  hint: string
+  checked: boolean
+  status: HomeItemStatus
+  note: string | null
+  reason: string | null
+  migrationId: string | null
+}
+
+export function hintForCategory(category: string | undefined): string {
+  switch (category) {
+    case 'communication':
+      return '搬走后聊天记录照常能看'
+    case 'dev_cache':
+      return '只是缓存，搬走不影响使用'
+    case 'ide':
+      return '搬走后设置和配置照常生效'
+    default:
+      return '搬走后程序照常使用'
+  }
+}
+
+export const useHomeStore = defineStore('home', () => {
+  const phase = ref<HomePhase>('idle')
+  const drives = ref<DriveSpace[]>([])
+  const selectedDrive = ref<string | null>(null)
+  const items = ref<HomeItem[]>([])
+  const currentPath = ref<string | null>(null)
+  const progress = ref<ProgressEvent | null>(null)
+  const cancelling = ref(false)
+  const freedBytes = ref(0)
+  const cFreeBytes = ref<number | null>(null)
+  const cTotalBytes = ref<number | null>(null)
+  const vssDegraded = ref(false)
+  const needsRecovery = ref(false)
+  const undoing = ref(false)
+  const undoFailures = ref<string[]>([])
+  const error = ref<string | null>(null)
+  const statusMessage = ref<string | null>(null)
+  const currentIndex = ref(0)
+  const runTotal = ref(0)
+  const scanCancelled = ref(false)
+
+  const targetCandidates = computed(() =>
+    drives.value.filter((d) => d.isFixed && d.isNtfs && !d.isSystem && d.freeBytes > 0))
+  const selectedTarget = computed<DriveSpace | null>(() =>
+    targetCandidates.value.find((d) => d.letter === selectedDrive.value) ?? null)
+  const checkedItems = computed(() => items.value.filter((i) => i.checked))
+  const checkedTotalBytes = computed(() =>
+    checkedItems.value.reduce((sum, i) => sum + i.sizeBytes, 0))
+  const migrating = computed(() => phase.value === 'migrating')
+
+  async function loadDrives() {
+    try {
+      const [list, cfg] = await Promise.all([ipc.listDrives(), ipc.getConfig()])
+      drives.value = list
+      const system = list.find((d) => d.isSystem) ?? list.find((d) => d.letter === 'C')
+      cFreeBytes.value = system ? system.freeBytes : null
+      cTotalBytes.value = system ? system.totalBytes : null
+      const candidates = targetCandidates.value
+      const repo = cfg.repository.trim()
+      const repoLetter = /^[A-Za-z]:/.test(repo) ? repo[0]!.toUpperCase() : null
+      const byRepo = candidates.find((d) => d.letter === repoLetter)
+      const byFree = [...candidates].sort((a, b) => b.freeBytes - a.freeBytes)[0]
+      selectedDrive.value = (byRepo ?? byFree)?.letter ?? null
+    } catch (e) {
+      drives.value = []
+      cFreeBytes.value = null
+      cTotalBytes.value = null
+      selectedDrive.value = null
+      error.value = humanizeError(e)
+    }
+  }
+
+  async function selectDrive(letter: string) {
+    if (!targetCandidates.value.some((d) => d.letter === letter)) return
+    const previous = selectedDrive.value
+    selectedDrive.value = letter
+    error.value = null
+    try {
+      const cfg = await ipc.getConfig()
+      await ipc.saveConfig({ ...cfg, repository: `${letter}:/Migrated` })
+    } catch (e) {
+      selectedDrive.value = previous
+      error.value = humanizeError(e)
+    }
+  }
+
+  async function startScan() {
+    if (phase.value === 'scanning' || phase.value === 'migrating') return
+    phase.value = 'scanning'
+    error.value = null
+    statusMessage.value = null
+    scanCancelled.value = false
+    const scan = useScanStore()
+    try {
+      if (scan.loading) {
+        await new Promise<void>((resolve) => {
+          const stop = scan.$subscribe(() => {
+            if (!scan.loading) {
+              stop()
+              resolve()
+            }
+          })
+          if (!scan.loading) {
+            stop()
+            resolve()
+          }
+        })
+      } else {
+        await scan.scan('auto', { silentFallback: true })
+      }
+      if (scanCancelled.value) {
+        scanCancelled.value = false
+        phase.value = 'idle'
+        return
+      }
+      if (scan.error) {
+        error.value = humanizeError(scan.error)
+        phase.value = 'idle'
+        return
+      }
+      const cfg = await ipc.getConfig()
+      const presetById = new Map(cfg.presets.map((p) => [p.id, p]))
+      items.value = scan.recommended
+        .filter((n) => n.autoMigrate)
+        .map((n) => {
+          const preset = n.matchedPreset ? presetById.get(n.matchedPreset) : undefined
+          return {
+            path: n.path,
+            presetId: n.matchedPreset,
+            name: preset?.name ?? n.displayName,
+            sizeBytes: n.sizeBytes,
+            hint: hintForCategory(preset?.category),
+            checked: true,
+            status: 'pending' as const,
+            note: null,
+            reason: null,
+            migrationId: null,
+          }
+        })
+        .sort((a, b) => b.sizeBytes - a.sizeBytes)
+      phase.value = 'review'
+    } catch (e) {
+      error.value = humanizeError(e)
+      phase.value = 'idle'
+    }
+  }
+
+  async function cancelScan() {
+    if (phase.value !== 'scanning') return
+    scanCancelled.value = true
+    try {
+      await useScanStore().cancelScan()
+    } catch (e) {
+      error.value = humanizeError(e)
+    }
+  }
+
+  function toggleItem(path: string) {
+    const item = items.value.find((i) => i.path === path)
+    if (item) item.checked = !item.checked
+  }
+
+  async function startMigrate() {
+    // 任务 6 实现
+  }
+
+  async function cancelMigrate() {
+    // 任务 6 实现
+  }
+
+  async function undo() {
+    // 任务 6 实现
+  }
+
+  function reset() {
+    phase.value = 'idle'
+    items.value = []
+    progress.value = null
+    currentPath.value = null
+    error.value = null
+    freedBytes.value = 0
+    vssDegraded.value = false
+    needsRecovery.value = false
+    undoFailures.value = []
+    currentIndex.value = 0
+    runTotal.value = 0
+    void loadDrives()
+  }
+
+  return {
+    phase, drives, selectedDrive, items, currentPath, progress, cancelling,
+    freedBytes, cFreeBytes, cTotalBytes, vssDegraded, needsRecovery, undoing,
+    undoFailures, error, statusMessage, currentIndex, runTotal,
+    targetCandidates, selectedTarget, checkedItems, checkedTotalBytes, migrating,
+    loadDrives, selectDrive, startScan, cancelScan, toggleItem,
+    startMigrate, cancelMigrate, undo, reset,
+  }
+})
