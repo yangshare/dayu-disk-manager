@@ -25,7 +25,7 @@ pub fn local_appdata_dayu_dir() -> AppResult<PathBuf> {
 }
 
 #[cfg(windows)]
-pub fn disk_free_bytes(path: &Path) -> AppResult<u64> {
+pub fn disk_space(path: &Path) -> AppResult<(u64, u64)> {
     use windows::core::PCWSTR;
     use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
     // GetDiskFreeSpaceExW requires the path (or one of its parents) to exist.
@@ -45,12 +45,87 @@ pub fn disk_free_bytes(path: &Path) -> AppResult<u64> {
         )
         .map_err(|e| AppError::Win32(format!("GetDiskFreeSpaceExW: {e}")))?;
     }
-    Ok(free_to_caller)
+    Ok((total, free_to_caller))
+}
+
+#[cfg(not(windows))]
+pub fn disk_space(_path: &Path) -> AppResult<(u64, u64)> {
+    Err(AppError::Win32("仅支持 Windows".into()))
+}
+
+#[cfg(windows)]
+pub fn disk_free_bytes(path: &Path) -> AppResult<u64> {
+    disk_space(path).map(|(_, free_to_caller)| free_to_caller)
 }
 
 #[cfg(not(windows))]
 pub fn disk_free_bytes(_path: &Path) -> AppResult<u64> {
     Err(AppError::Win32("仅支持 Windows".into()))
+}
+
+/// 盘符容量信息（供首页容量卡与目标盘选择使用）。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DriveSpace {
+    pub letter: String,
+    pub root: String,
+    pub total_bytes: u64,
+    pub free_bytes: u64,
+    pub is_system: bool,
+    pub is_ntfs: bool,
+    pub is_fixed: bool,
+}
+
+/// 由盘符、类型、文件系统与容量构造 DriveSpace（纯函数，便于单测）。
+pub fn build_drive_space(
+    letter: char,
+    is_fixed: bool,
+    fs_name: &str,
+    total_bytes: u64,
+    free_bytes: u64,
+) -> DriveSpace {
+    let upper = letter.to_ascii_uppercase();
+    DriveSpace {
+        letter: upper.to_string(),
+        root: format!("{upper}:\\"),
+        total_bytes,
+        free_bytes,
+        is_system: upper == 'C',
+        is_ntfs: fs_name.eq_ignore_ascii_case("ntfs"),
+        is_fixed,
+    }
+}
+
+/// 枚举本机固定盘及其容量；单个盘读取失败跳过，不整体失败。
+#[cfg(windows)]
+pub fn list_drives() -> AppResult<Vec<DriveSpace>> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::GetDriveTypeW;
+    // Win32 GetDriveTypeW 返回值：3 = DRIVE_FIXED（与 scanner.rs 保持一致）。
+    const DRIVE_FIXED: u32 = 3;
+    let mut out = Vec::new();
+    for byte in b'A'..=b'Z' {
+        let letter = byte as char;
+        let root = format!("{letter}:\\");
+        let wide = to_wide(&root);
+        let kind = unsafe { GetDriveTypeW(PCWSTR(wide.as_ptr())) };
+        if kind != DRIVE_FIXED {
+            continue;
+        }
+        let root_path = Path::new(&root);
+        let Ok((total, free)) = disk_space(root_path) else {
+            continue;
+        };
+        let is_ntfs = volume_info(root_path).map(|(_, ntfs)| ntfs).unwrap_or(false);
+        let fs_name = if is_ntfs { "ntfs" } else { "other" };
+        out.push(build_drive_space(letter, true, fs_name, total, free));
+    }
+    Ok(out)
+}
+
+#[cfg(not(windows))]
+pub fn list_drives() -> AppResult<Vec<DriveSpace>> {
+    Ok(Vec::new())
 }
 
 #[cfg(windows)]
@@ -1842,5 +1917,35 @@ mod tests {
         assert!(validate_open_directory_path(Path::new("C:\\bad\0dir")).is_err());
         assert!(validate_open_directory_path(&file).is_err());
         assert!(validate_open_directory_path(&dir.path().join("missing")).is_err());
+    }
+
+    #[test]
+    fn build_drive_space_classifies_system_ntfs_fixed_drive() {
+        let drive = build_drive_space('c', true, "NTFS", 512_000_000_000, 132_000_000_000);
+        assert_eq!(drive.letter, "C");
+        assert_eq!(drive.root, "C:\\");
+        assert!(drive.is_system);
+        assert!(drive.is_ntfs);
+        assert!(drive.is_fixed);
+        assert_eq!(drive.total_bytes, 512_000_000_000);
+        assert_eq!(drive.free_bytes, 132_000_000_000);
+    }
+
+    #[test]
+    fn build_drive_space_marks_non_system_non_ntfs_drive() {
+        let drive = build_drive_space('d', true, "exFAT", 100, 40);
+        assert_eq!(drive.letter, "D");
+        assert!(!drive.is_system);
+        assert!(!drive.is_ntfs);
+        assert!(drive.is_fixed);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn list_drives_smoke_contains_system_drive() {
+        let drives = list_drives().expect("list_drives 应成功");
+        assert!(drives
+            .iter()
+            .any(|d| d.letter == "C" && d.total_bytes > 0 && d.free_bytes <= d.total_bytes));
     }
 }

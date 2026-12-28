@@ -111,6 +111,7 @@ pub fn run() {
             commands::save_config,
             commands::export_history,
             commands::get_recovery_advice,
+            commands::list_drives,
         ])
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_dialog::init())

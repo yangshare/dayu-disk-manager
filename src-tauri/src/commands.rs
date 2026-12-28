@@ -928,6 +928,11 @@ pub fn open_directory(path: String) -> AppResult<()> {
     crate::win32::open_directory(Path::new(&path))
 }
 
+#[tauri::command]
+pub fn list_drives() -> AppResult<Vec<crate::win32::DriveSpace>> {
+    crate::win32::list_drives()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1917,6 +1922,12 @@ mod tests {
     #[test]
     fn open_directory_rejects_relative_path() {
         assert!(open_directory("relative\\dir".into()).is_err());
+    }
+
+    #[test]
+    fn list_drives_command_returns_system_drive() {
+        let drives = list_drives().expect("list_drives");
+        assert!(drives.iter().any(|d| d.letter == "C" && d.total_bytes > 0));
     }
 }
 
