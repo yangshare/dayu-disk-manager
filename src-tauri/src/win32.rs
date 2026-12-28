@@ -1130,6 +1130,40 @@ pub fn open_directory(_path: &Path) -> AppResult<()> {
     Err(AppError::Win32("仅支持 Windows".into()))
 }
 
+/// 打开资源管理器回收站所用到的最小启动参数（纯函数，便于单测）。
+pub fn recycle_bin_launch_target() -> (&'static str, &'static str) {
+    ("explorer.exe", "shell:RecycleBinFolder")
+}
+
+/// 用资源管理器打开系统回收站。
+#[cfg(windows)]
+pub fn open_recycle_bin() -> AppResult<()> {
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    let (file, params) = recycle_bin_launch_target();
+    let verb = to_wide("open");
+    let file = to_wide(file);
+    let params = to_wide(params);
+    let hinst = unsafe {
+        ShellExecuteW(
+            None,
+            PCWSTR(verb.as_ptr()),
+            PCWSTR(file.as_ptr()),
+            PCWSTR(params.as_ptr()),
+            None,
+            SW_SHOWNORMAL,
+        )
+    };
+    classify_open_directory_result(hinst.0 as isize)
+        .map_err(|code| AppError::Win32(format!("打开回收站失败（ShellExecuteW 返回 {code}）")))
+}
+
+#[cfg(not(windows))]
+pub fn open_recycle_bin() -> AppResult<()> {
+    Err(AppError::Win32("仅支持 Windows".into()))
+}
+
 // ===== 非 windows 平台 stub（保证 cargo build 通过） =====
 
 #[cfg(not(windows))]
@@ -1947,5 +1981,10 @@ mod tests {
         assert!(drives
             .iter()
             .any(|d| d.letter == "C" && d.total_bytes > 0 && d.free_bytes <= d.total_bytes));
+    }
+
+    #[test]
+    fn recycle_bin_launch_target_uses_explorer_shell_folder() {
+        assert_eq!(recycle_bin_launch_target(), ("explorer.exe", "shell:RecycleBinFolder"));
     }
 }

@@ -208,4 +208,16 @@ describe('App 简化模式导航', () => {
       expect.objectContaining({ kind: 'warning' }),
     )
   })
+
+  it('首页恢复原状进行中提示将中断恢复', async () => {
+    const { useHomeStore } = await import('./stores/home')
+    useHomeStore().undoing = true
+    await mountApp()
+    mocks.ask.mockResolvedValueOnce(false)
+    await closeHandler!(closeEvent())
+    expect(mocks.ask).toHaveBeenCalledWith(
+      '正在恢复原状中，关闭窗口将中断恢复。确定要关闭吗？',
+      expect.objectContaining({ kind: 'warning' }),
+    )
+  })
 })

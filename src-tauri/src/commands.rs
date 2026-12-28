@@ -933,6 +933,11 @@ pub fn list_drives() -> AppResult<Vec<crate::win32::DriveSpace>> {
     crate::win32::list_drives()
 }
 
+#[tauri::command]
+pub fn open_recycle_bin() -> AppResult<()> {
+    crate::win32::open_recycle_bin()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

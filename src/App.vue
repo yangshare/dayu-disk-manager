@@ -35,7 +35,7 @@ async function handleCloseRequested(event: CloseRequestedEvent) {
   if (closePromptOpen) return
   closePromptOpen = true
   try {
-    const confirmed = await confirmClose(scanStore.loading, migrateStore.running || homeStore.migrating)
+    const confirmed = await confirmClose(scanStore.loading, migrateStore.running || homeStore.migrating, homeStore.undoing)
     if (confirmed) await appWindow?.destroy()
   } catch {
     // 关窗失败时保持窗口打开，避免静默丢失当前状态

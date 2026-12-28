@@ -2,12 +2,12 @@ import { computed, ref } from 'vue'
 import { defineStore } from 'pinia'
 import { ipc } from '../ipc/invoke'
 import { onProgress, onVssDegraded } from '../ipc/events'
-import type { DriveSpace, ProgressEvent } from '../ipc/types'
+import type { DriveSpace, PrecheckReport, ProgressEvent } from '../ipc/types'
 import { humanizeError } from '../ipc/humanize'
 import { useScanStore } from './scan'
 
 export type HomePhase = 'idle' | 'scanning' | 'review' | 'migrating' | 'done'
-export type HomeItemStatus = 'pending' | 'running' | 'ok' | 'failed' | 'cancelled'
+export type HomeItemStatus = 'pending' | 'running' | 'ok' | 'restored' | 'failed' | 'cancelled'
 
 export interface HomeItem {
   path: string
@@ -45,6 +45,7 @@ export const useHomeStore = defineStore('home', () => {
   const cancelling = ref(false)
   const freedBytes = ref(0)
   const cFreeBytes = ref<number | null>(null)
+  const cFreeBefore = ref<number | null>(null)
   const cTotalBytes = ref<number | null>(null)
   const vssDegraded = ref(false)
   const needsRecovery = ref(false)
@@ -177,8 +178,28 @@ export const useHomeStore = defineStore('home', () => {
     if (item) item.checked = !item.checked
   }
 
+  async function ensureRepositoryForSelectedDrive(): Promise<boolean> {
+    const letter = selectedDrive.value
+    if (letter === null) return false
+    try {
+      const cfg = await ipc.getConfig()
+      const repo = cfg.repository.trim()
+      const repoLetter = /^[A-Za-z]:/.test(repo) ? repo[0]!.toUpperCase() : null
+      if (repoLetter !== letter) {
+        await ipc.saveConfig({ ...cfg, repository: `${letter}:/Migrated` })
+      }
+      return true
+    } catch (e) {
+      error.value = humanizeError(e)
+      return false
+    }
+  }
+
   async function startMigrate() {
     if (phase.value !== 'review' || selectedDrive.value === null) return
+    error.value = null
+    if (!(await ensureRepositoryForSelectedDrive())) return
+    cFreeBefore.value = cFreeBytes.value
     phase.value = 'migrating'
     cancelling.value = false
     freedBytes.value = 0
@@ -187,21 +208,22 @@ export const useHomeStore = defineStore('home', () => {
     needsRecovery.value = false
     undoFailures.value = []
     statusMessage.value = null
-    error.value = null
 
     const targets = items.value.filter((i) => i.checked)
     runTotal.value = targets.length
     let currentMigrationId: string | null = null
-    const unlistenProgress = await onProgress((event) => {
-      if (currentMigrationId && event.taskId === `task-${currentMigrationId}`) {
-        progress.value = event
-      }
-    })
-    const unlistenVss = await onVssDegraded(() => {
-      vssDegraded.value = true
-    })
+    let unlistenProgress: (() => void) | undefined
+    let unlistenVss: (() => void) | undefined
     let cancelled = false
     try {
+      unlistenProgress = await onProgress((event) => {
+        if (currentMigrationId && event.taskId === `task-${currentMigrationId}`) {
+          progress.value = event
+        }
+      })
+      unlistenVss = await onVssDegraded(() => {
+        vssDegraded.value = true
+      })
       for (let idx = 0; idx < targets.length; idx += 1) {
         const item = targets[idx]!
         if (cancelled || cancelling.value) {
@@ -212,27 +234,38 @@ export const useHomeStore = defineStore('home', () => {
         item.status = 'running'
         currentPath.value = item.path
         progress.value = null
+        let report: PrecheckReport
         try {
-          const report = await ipc.precheckMigrate(item.path)
-          if (cancelling.value) {
-            item.status = 'cancelled'
-            cancelled = true
-            continue
-          }
-          if (!report.ok) {
-            item.status = 'failed'
-            item.reason = humanizeError(report.blockers[0] ?? '')
-            continue
-          }
-          const migrationId = crypto.randomUUID?.() ?? `m-${Date.now()}-${idx}`
-          currentMigrationId = migrationId
+          report = await ipc.precheckMigrate(item.path)
+        } catch (e) {
+          item.status = 'failed'
+          item.reason = humanizeError(e)
+          continue
+        }
+        if (cancelling.value) {
+          item.status = 'cancelled'
+          cancelled = true
+          continue
+        }
+        if (!report.ok) {
+          item.status = 'failed'
+          item.reason = humanizeError(report.blockers[0] ?? '')
+          continue
+        }
+        const occupied = report.warnings.some((w) => w.includes('占用') || w.includes('请先关闭'))
+        const migrationId = crypto.randomUUID?.() ?? `m-${Date.now()}-${idx}`
+        currentMigrationId = migrationId
+        try {
           const migration = await ipc.startMigrate(
             migrationId, item.path, item.presetId, report.vssAvailable,
           )
           item.status = 'ok'
           item.migrationId = migrationId
-          if (migration.status === 'old_pending_delete') item.note = '旧文件稍后清理'
-          freedBytes.value += item.sizeBytes
+          if (migration.status === 'old_pending_delete') {
+            item.note = '原位置的旧文件还在 C 盘，没省出空间'
+          } else {
+            freedBytes.value += item.sizeBytes
+          }
         } catch (e) {
           if (cancelling.value && String(e).includes('用户取消')) {
             item.status = 'cancelled'
@@ -246,11 +279,10 @@ export const useHomeStore = defineStore('home', () => {
           if (record) {
             item.status = 'ok'
             item.migrationId = record.id
-            item.note = '旧文件稍后清理'
-            freedBytes.value += item.sizeBytes
+            item.note = '原位置的旧文件还在 C 盘，没省出空间'
           } else {
             item.status = 'failed'
-            item.reason = humanizeError(e)
+            item.reason = occupied ? '文件正在被使用，请先关闭相关程序后再试' : humanizeError(e)
           }
         }
         if (cancelling.value) cancelled = true
@@ -260,8 +292,8 @@ export const useHomeStore = defineStore('home', () => {
         needsRecovery.value = advice.length > 0
       }
     } finally {
-      unlistenProgress()
-      unlistenVss()
+      unlistenProgress?.()
+      unlistenVss?.()
       currentPath.value = null
       progress.value = null
       phase.value = 'done'
@@ -289,8 +321,9 @@ export const useHomeStore = defineStore('home', () => {
       for (const item of okItems) {
         try {
           await ipc.startRestore(item.migrationId!, false)
+          item.status = 'restored'
         } catch (e) {
-          undoFailures.value.push(`${item.name}：${humanizeError(e)}`)
+          undoFailures.value.push(`${item.name}：${humanizeError(e, 'restore')}`)
         }
       }
       if (undoFailures.value.length === 0) {
@@ -300,6 +333,14 @@ export const useHomeStore = defineStore('home', () => {
       }
     } finally {
       undoing.value = false
+    }
+  }
+
+  async function openRecycleBin() {
+    try {
+      await ipc.openRecycleBin()
+    } catch (e) {
+      error.value = humanizeError(e)
     }
   }
 
@@ -320,10 +361,10 @@ export const useHomeStore = defineStore('home', () => {
 
   return {
     phase, drives, selectedDrive, items, currentPath, progress, cancelling,
-    freedBytes, cFreeBytes, cTotalBytes, vssDegraded, needsRecovery, undoing,
+    freedBytes, cFreeBytes, cFreeBefore, cTotalBytes, vssDegraded, needsRecovery, undoing,
     undoFailures, error, statusMessage, currentIndex, runTotal,
     targetCandidates, selectedTarget, checkedItems, checkedTotalBytes, migrating,
     loadDrives, selectDrive, startScan, cancelScan, toggleItem,
-    startMigrate, cancelMigrate, undo, reset,
+    startMigrate, cancelMigrate, undo, openRecycleBin, reset,
   }
 })

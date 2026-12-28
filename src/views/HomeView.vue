@@ -94,6 +94,11 @@ const currentStepIndex = computed(() => {
 const okItems = computed(() => store.items.filter((i) => i.status === 'ok'))
 const failedItems = computed(() => store.items.filter((i) => i.status === 'failed'))
 const cancelledCount = computed(() => store.items.filter((i) => i.status === 'cancelled').length)
+const pendingCleanupItems = computed(() => store.items.filter((i) => i.status === 'ok' && i.note))
+const actualFreed = computed<number | null>(() => {
+  if (store.cFreeBefore === null || store.cFreeBytes === null) return null
+  return Math.max(0, store.cFreeBytes - store.cFreeBefore)
+})
 
 async function confirmCancel() {
   const ok = await ask('确定停止吗？已经复制一半的文件会自动清理，不会损坏原来的数据。', {
@@ -125,6 +130,11 @@ async function confirmUndo() {
       </div>
     </header>
 
+    <div v-if="store.error" class="notice notice-error home-error" data-testid="home-error">
+      {{ store.error }}
+      <button v-if="store.phase === 'idle'" class="button button-secondary" data-testid="home-retry" @click="store.startScan()">重试</button>
+    </div>
+
     <section v-if="store.phase === 'idle'" class="home-panel" data-testid="home-idle">
       <div class="capacity-card">
         <template v-if="store.cTotalBytes !== null && store.cFreeBytes !== null">
@@ -134,10 +144,6 @@ async function confirmUndo() {
         <strong v-else>暂时读不到 C 盘信息</strong>
       </div>
 
-      <div v-if="store.error" class="notice notice-error">
-        {{ store.error }}
-        <button class="button button-secondary" data-testid="home-retry" @click="store.startScan()">重试</button>
-      </div>
       <div v-if="store.statusMessage" class="notice notice-success">{{ store.statusMessage }}</div>
 
       <button class="button button-primary button-large" data-testid="home-start" @click="store.startScan()">
@@ -179,8 +185,12 @@ async function confirmUndo() {
           </option>
         </select>
       </div>
+      <div v-else-if="store.drives.length === 0" class="notice notice-warn" data-testid="home-no-drives">
+        暂时读不到磁盘信息
+        <button class="button button-secondary" data-testid="home-retry-drives" @click="store.loadDrives()">重试读取磁盘</button>
+      </div>
       <div v-else class="notice notice-warn" data-testid="home-no-target">
-        没有找到可以搬去的其他盘（需要 NTFS 格式的非系统盘）
+        没有找到可以搬去的其他硬盘分区
         <button class="button button-secondary" data-testid="home-go-settings" @click="goSettings">去设置</button>
       </div>
 
@@ -228,7 +238,20 @@ async function confirmUndo() {
     </section>
 
     <section v-else-if="store.phase === 'done'" class="home-panel" data-testid="home-result">
-      <h3 class="home-heading">✅ 已腾出 {{ formatSize(store.freedBytes) }}，C 盘现在剩 {{ formatSize(store.cFreeBytes ?? 0) }}</h3>
+      <h3 class="home-heading">✅ 已搬到新盘 {{ formatSize(store.freedBytes) }}</h3>
+      <p class="home-note" data-testid="home-c-free">
+        <template v-if="store.cFreeBytes !== null">
+          C 盘现在剩 {{ formatSize(store.cFreeBytes) }}<template v-if="store.cFreeBefore !== null">（搬之前剩 {{ formatSize(store.cFreeBefore) }}）</template>
+        </template>
+        <template v-else>暂时读不到 C 盘剩余空间</template>
+      </p>
+      <p v-if="actualFreed !== null && store.freedBytes > 0 && actualFreed >= store.freedBytes / 2" class="home-note" data-testid="home-actual-freed">
+        C 盘已多出 {{ formatSize(actualFreed) }}
+      </p>
+      <div v-else-if="store.freedBytes > 0" class="home-recycle" data-testid="home-recycle-hint">
+        <p class="home-note">原来的文件还在回收站里占着 C 盘空间。打开回收站，点“清空回收站”后，C 盘才会多出这 {{ formatSize(store.freedBytes) }}。</p>
+        <button class="button button-secondary" data-testid="home-open-recycle" @click="store.openRecycleBin()">打开回收站</button>
+      </div>
       <ul v-if="okItems.length > 0" class="home-list">
         <li v-for="item in okItems" :key="item.path" class="home-item home-item-label">
           <strong>{{ item.name }}</strong>
@@ -242,8 +265,12 @@ async function confirmUndo() {
         </li>
       </ul>
       <p v-if="cancelledCount > 0" class="home-note">已停止，剩余 {{ cancelledCount }} 个没有搬</p>
+      <p v-if="pendingCleanupItems.length > 0" class="home-note" data-testid="home-pending-cleanup">
+        有 {{ pendingCleanupItems.length }} 个目录的原位置旧文件还留在 C 盘，没省出这部分空间。
+        <button class="button button-secondary" data-testid="home-go-links-cleanup" @click="goLinks">去高级模式处理</button>
+      </p>
       <p v-if="store.needsRecovery" class="home-note">
-        有目录需要修复，请到高级模式查看
+        有未完成的搬家任务，请到高级模式查看处理办法。
         <button class="button button-secondary" data-testid="home-go-links" @click="goLinks">去查看</button>
       </p>
       <p v-if="store.vssDegraded" class="home-note">有文件正在使用，已自动用普通方式完成，不影响结果。</p>
@@ -251,7 +278,7 @@ async function confirmUndo() {
         <li v-for="(failure, i) in store.undoFailures" :key="i" class="home-item home-fail">恢复失败：{{ failure }}</li>
       </ul>
       <div class="home-actions">
-        <button class="button button-primary" data-testid="home-done" @click="store.reset()">完成</button>
+        <button class="button button-primary" data-testid="home-done" :disabled="store.undoing" @click="store.reset()">完成</button>
         <button
           v-if="okItems.length > 0"
           class="button button-secondary"
@@ -289,6 +316,8 @@ async function confirmUndo() {
 .home-steps li.done { color: #18794e; background: #e8f8ef; }
 .home-steps li.current { color: var(--accent-dark); background: #e2efff; font-weight: 650; }
 .home-fail { color: #b42318; font-size: 12px; }
+.home-error { display: inline-flex; align-items: center; gap: 8px; margin-bottom: 14px; }
+.home-recycle { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; padding: 10px 12px; border: 1px solid #f0d9a8; border-radius: 8px; background: #fff8e6; }
 .notice-success { color: #18794e; background: #edf9f2; border: 1px solid #c9efd9; }
 .notice-warn { color: #a96800; background: #fff3d8; border: 1px solid #f0d9a8; display: inline-flex; align-items: center; gap: 8px; }
 .spinning { animation: spin 1s linear infinite; }

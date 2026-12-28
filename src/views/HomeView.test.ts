@@ -8,7 +8,7 @@ const mocks = vi.hoisted(() => ({
   listDrives: vi.fn(), getConfig: vi.fn(), saveConfig: vi.fn(),
   scanDrive: vi.fn(), listRecommended: vi.fn(), cancelScan: vi.fn(),
   precheckMigrate: vi.fn(), startMigrate: vi.fn(), cancelMigrate: vi.fn(),
-  listLinks: vi.fn(), startRestore: vi.fn(), getRecoveryAdvice: vi.fn(),
+  listLinks: vi.fn(), startRestore: vi.fn(), getRecoveryAdvice: vi.fn(), openRecycleBin: vi.fn(),
   onProgress: vi.fn(), onVssDegraded: vi.fn(),
   onScanProgress: vi.fn(), onScanInvalidated: vi.fn(), onScanPatched: vi.fn(),
   ask: vi.fn(), push: vi.fn(),
@@ -20,6 +20,7 @@ vi.mock('../ipc/invoke', () => ({
     scanDrive: mocks.scanDrive, listRecommended: mocks.listRecommended, cancelScan: mocks.cancelScan,
     precheckMigrate: mocks.precheckMigrate, startMigrate: mocks.startMigrate, cancelMigrate: mocks.cancelMigrate,
     listLinks: mocks.listLinks, startRestore: mocks.startRestore, getRecoveryAdvice: mocks.getRecoveryAdvice,
+    openRecycleBin: mocks.openRecycleBin,
   },
 }))
 vi.mock('../ipc/events', () => ({
@@ -83,6 +84,7 @@ beforeEach(() => {
   mocks.listLinks.mockReset().mockResolvedValue([])
   mocks.startRestore.mockReset().mockResolvedValue(true)
   mocks.getRecoveryAdvice.mockReset().mockResolvedValue([])
+  mocks.openRecycleBin.mockReset().mockResolvedValue(undefined)
   for (const fn of [mocks.onProgress, mocks.onVssDegraded, mocks.onScanProgress, mocks.onScanInvalidated, mocks.onScanPatched]) {
     fn.mockReset().mockResolvedValue(vi.fn())
   }
@@ -169,8 +171,38 @@ describe('HomeView 首页与清单', () => {
     await flushPromises()
     await wrapper.get('[data-testid="home-start"]').trigger('click')
     await flushPromises()
-    expect(wrapper.text()).toContain('没有找到可以搬去的其他盘')
+    expect(wrapper.text()).toContain('没有找到可以搬去的其他硬盘分区')
     expect(wrapper.get('[data-testid="home-migrate"]').attributes('disabled')).toBeDefined()
+  })
+
+  it('读不到磁盘列表时清单页提供重试读取磁盘', async () => {
+    mocks.listDrives.mockResolvedValueOnce([]).mockResolvedValue([drive('C', 132 * GB, { totalBytes: 512 * GB }), drive('D', 210 * GB)])
+    const wrapper = mount(HomeView)
+    await flushPromises()
+    await wrapper.get('[data-testid="home-start"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('暂时读不到磁盘信息')
+    await wrapper.get('[data-testid="home-retry-drives"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('暂时读不到磁盘信息')
+    expect((wrapper.get('[data-testid="home-target"]').element as HTMLSelectElement).value).toBe('D')
+  })
+
+  it('切换目标盘保存失败时显示人话错误并回滚选中', async () => {
+    mocks.listDrives.mockResolvedValue([
+      drive('C', 132 * GB, { totalBytes: 512 * GB }),
+      drive('D', 210 * GB),
+      drive('E', 900 * GB),
+    ])
+    const wrapper = mount(HomeView)
+    await flushPromises()
+    await wrapper.get('[data-testid="home-start"]').trigger('click')
+    await flushPromises()
+    mocks.saveConfig.mockRejectedValueOnce(new Error('store 错误: 磁盘只读'))
+    await wrapper.get('[data-testid="home-target"]').setValue('E')
+    await flushPromises()
+    expect(wrapper.text()).toContain('出了点问题，请再试一次')
+    expect((wrapper.get('[data-testid="home-target"]').element as HTMLSelectElement).value).toBe('D')
   })
 })
 
@@ -226,18 +258,88 @@ describe('HomeView 搬家、完成与恢复原状', () => {
     await flushPromises()
   })
 
-  it('完成后显示已腾出、C 盘剩余、成功项与恢复按钮', async () => {
+  it('完成后显示已搬到新盘、C 盘剩余、回收站指引与恢复按钮', async () => {
     mocks.ask.mockResolvedValueOnce(true)
     const wrapper = await toReview()
     await wrapper.get('[data-testid="home-migrate"]').trigger('click')
     await flushPromises()
 
-    expect(wrapper.text()).toContain('已腾出 40.0 GB')
+    expect(wrapper.text()).toContain('已搬到新盘 40.0 GB')
     expect(wrapper.text()).toContain('C 盘现在剩 132.0 GB')
+    expect(wrapper.text()).toContain('回收站')
+    expect(wrapper.text()).toContain('清空回收站')
+    await wrapper.get('[data-testid="home-open-recycle"]').trigger('click')
+    await flushPromises()
+    expect(mocks.openRecycleBin).toHaveBeenCalledTimes(1)
     await wrapper.get('[data-testid="home-undo"]').trigger('click')
     await flushPromises()
     expect(mocks.ask).toHaveBeenCalledWith('确定把刚搬走的目录搬回原来的位置吗？', expect.objectContaining({ title: '恢复原状' }))
     expect(mocks.startRestore).toHaveBeenCalledTimes(2)
+  })
+
+  it('C 盘实际多出空间时显示实际增加量而不是回收站指引', async () => {
+    let calls = 0
+    mocks.listDrives.mockImplementation(async () => {
+      calls += 1
+      return [
+        drive('C', (calls === 1 ? 132 : 172) * GB, { totalBytes: 512 * GB }),
+        drive('D', 210 * GB),
+      ]
+    })
+    const wrapper = await toReview()
+    await wrapper.get('[data-testid="home-migrate"]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('C 盘已多出 40.0 GB')
+    expect(wrapper.find('[data-testid="home-recycle-hint"]').exists()).toBe(false)
+  })
+
+  it('旧文件还留在 C 盘的目录如实提示并不计入已搬到新盘', async () => {
+    mocks.startMigrate.mockResolvedValueOnce({ id: 'm-1', status: 'old_pending_delete' })
+    const wrapper = await toReview()
+    await wrapper.get('[data-testid="home-migrate"]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('原位置的旧文件还在 C 盘，没省出空间')
+    expect(wrapper.text()).toContain('已搬到新盘 8.0 GB')
+    expect(wrapper.find('[data-testid="home-pending-cleanup"]').exists()).toBe(true)
+  })
+
+  it('读不到 C 盘剩余空间时完成页显示占位文案', async () => {
+    mocks.listDrives.mockResolvedValue([drive('D', 210 * GB)])
+    const wrapper = await toReview()
+    await wrapper.get('[data-testid="home-migrate"]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('暂时读不到 C 盘剩余空间')
+  })
+
+  it('恢复原状进行中禁用完成按钮', async () => {
+    mocks.ask.mockResolvedValueOnce(true)
+    mocks.startRestore.mockReturnValueOnce(new Promise(() => {}))
+    const wrapper = await toReview()
+    await wrapper.get('[data-testid="home-migrate"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="home-undo"]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.get('[data-testid="home-done"]').attributes('disabled')).toBeDefined()
+  })
+
+  it('首页各阶段不出现技术术语', async () => {
+    const banned = ['VSS', 'MFT', 'NTFS', '软链接', '仓库', '预检', '阻断项']
+    const wrapper = mount(HomeView)
+    await flushPromises()
+    const texts = [wrapper.text()]
+    await wrapper.get('[data-testid="home-start"]').trigger('click')
+    await flushPromises()
+    texts.push(wrapper.text())
+    await wrapper.get('[data-testid="home-migrate"]').trigger('click')
+    await flushPromises()
+    texts.push(wrapper.text())
+    for (const text of texts) {
+      for (const word of banned) expect(text).not.toContain(word)
+    }
   })
 
   it('完成页列出没搬成的目录与人话原因', async () => {

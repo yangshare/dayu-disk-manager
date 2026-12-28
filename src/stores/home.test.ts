@@ -23,6 +23,7 @@ const mocks = vi.hoisted(() => ({
   listLinks: vi.fn(),
   startRestore: vi.fn(),
   getRecoveryAdvice: vi.fn(),
+  openRecycleBin: vi.fn(),
   onProgress: vi.fn(),
   onVssDegraded: vi.fn(),
 }))
@@ -38,6 +39,7 @@ vi.mock('../ipc/invoke', () => ({
     listLinks: mocks.listLinks,
     startRestore: mocks.startRestore,
     getRecoveryAdvice: mocks.getRecoveryAdvice,
+    openRecycleBin: mocks.openRecycleBin,
   },
 }))
 vi.mock('../ipc/events', () => ({
@@ -97,6 +99,7 @@ beforeEach(() => {
   mocks.listLinks.mockReset().mockResolvedValue([])
   mocks.startRestore.mockReset().mockResolvedValue(true)
   mocks.getRecoveryAdvice.mockReset().mockResolvedValue([])
+  mocks.openRecycleBin.mockReset().mockResolvedValue(undefined)
   mocks.onProgress.mockReset().mockResolvedValue(vi.fn())
   mocks.onVssDegraded.mockReset().mockResolvedValue(vi.fn())
 })
@@ -120,12 +123,12 @@ describe('home store 扫描与清单', () => {
   })
 
   it('扫描失败回到 idle 并显示人话错误', async () => {
-    scanMock.error = 'Win32 错误: 拒绝访问 (os error 5)'
+    scanMock.error = 'Win32 错误: 未知故障'
     const store = useHomeStore()
     await store.startScan()
 
     expect(store.phase).toBe('idle')
-    expect(store.error).toBe('出了点问题，可以到高级模式查看详情')
+    expect(store.error).toBe('出了点问题，请再试一次')
   })
 
   it('没有可一键搬走的目录时进入 review 空状态', async () => {
@@ -182,7 +185,7 @@ describe('home store 扫描与清单', () => {
     mocks.saveConfig.mockRejectedValueOnce(new Error('store 错误: 磁盘只读'))
     await store.selectDrive('D')
     expect(store.selectedDrive).toBe('E')
-    expect(store.error).toBe('出了点问题，可以到高级模式查看详情')
+    expect(store.error).toBe('出了点问题，请再试一次')
   })
 })
 
@@ -235,7 +238,7 @@ describe('home store 搬家、取消与恢复原状', () => {
     expect(store.phase).toBe('done')
   })
 
-  it('预检本身抛错时记该项失败并继续下一项', async () => {
+  it('预检本身抛错时记该项失败并继续下一项，不做旧记录查询', async () => {
     const store = useHomeStore()
     await ready(store)
     mocks.precheckMigrate.mockImplementation(async (path: string) => {
@@ -247,6 +250,49 @@ describe('home store 搬家、取消与恢复原状', () => {
 
     expect(store.items.find((i) => i.path === 'C:\\wechat')!.status).toBe('failed')
     expect(store.items.find((i) => i.path === 'C:\\qq')!.status).toBe('ok')
+    expect(mocks.listLinks).not.toHaveBeenCalled()
+  })
+
+  it('预检提示程序正在占用时，搬家失败原因提示先关闭程序', async () => {
+    const store = useHomeStore()
+    await ready(store)
+    mocks.precheckMigrate.mockImplementation(async (path: string) => path === 'C:\\qq'
+      ? { ok: true, warnings: ['源目录被进程占用，请先关闭 微信：wechat'], blockers: [], sourceSizeBytes: 500, targetFreeBytes: 1e9, vssAvailable: true }
+      : { ok: true, warnings: [], blockers: [], sourceSizeBytes: 300, targetFreeBytes: 1e9, vssAvailable: true })
+    mocks.startMigrate.mockRejectedValueOnce(new Error('IO 错误: 文件复制中断'))
+
+    await store.startMigrate()
+
+    const qq = store.items.find((i) => i.path === 'C:\\qq')!
+    expect(qq.status).toBe('failed')
+    expect(qq.reason).toBe('文件正在被使用，请先关闭相关程序后再试')
+  })
+
+  it('目标盘与已保存仓库不一致时先写回配置再开始搬家', async () => {
+    mocks.listDrives.mockResolvedValue([drive('C', 132 * GB, { totalBytes: 512 * GB }), drive('E', 900 * GB)])
+    scanMock.recommended = [treeNode('C:\\wechat', { sizeBytes: 100, matchedPreset: 'wechat', autoMigrate: true })]
+    const store = useHomeStore()
+    await store.loadDrives()
+    expect(store.selectedDrive).toBe('E')
+    await store.startScan()
+    await store.startMigrate()
+
+    expect(mocks.saveConfig).toHaveBeenCalledWith(expect.objectContaining({ repository: 'E:/Migrated' }))
+    expect(mocks.precheckMigrate).toHaveBeenCalled()
+  })
+
+  it('写回目标盘配置失败时不开始搬家、留在清单页并提示人话错误', async () => {
+    mocks.listDrives.mockResolvedValue([drive('C', 132 * GB, { totalBytes: 512 * GB }), drive('E', 900 * GB)])
+    scanMock.recommended = [treeNode('C:\\wechat', { sizeBytes: 100, matchedPreset: 'wechat', autoMigrate: true })]
+    const store = useHomeStore()
+    await store.loadDrives()
+    await store.startScan()
+    mocks.saveConfig.mockRejectedValueOnce(new Error('store 错误: 磁盘只读'))
+    await store.startMigrate()
+
+    expect(mocks.precheckMigrate).not.toHaveBeenCalled()
+    expect(store.phase).toBe('review')
+    expect(store.error).toBe('出了点问题，请再试一次')
   })
 
   it('startMigrate 抛错但有 old_pending_delete 记录时改判成功并附注', async () => {
@@ -263,8 +309,56 @@ describe('home store 搬家、取消与恢复原状', () => {
     const qq = store.items.find((i) => i.path === 'C:\\qq')!
     expect(qq.status).toBe('ok')
     expect(qq.migrationId).toBe('m-9')
-    expect(qq.note).toBe('旧文件稍后清理')
-    expect(store.freedBytes).toBe(800)
+    expect(qq.note).toBe('原位置的旧文件还在 C 盘，没省出空间')
+    expect(store.freedBytes).toBe(300)
+  })
+
+  it('旧文件待清理的成功项不计入已腾出空间并如实说明', async () => {
+    scanMock.recommended = [treeNode('C:\\qq', { sizeBytes: 500, matchedPreset: 'qq', autoMigrate: true })]
+    const store = useHomeStore()
+    await store.loadDrives()
+    await store.startScan()
+    mocks.startMigrate.mockResolvedValueOnce({ id: 'm-1', status: 'old_pending_delete' })
+
+    await store.startMigrate()
+
+    const qq = store.items[0]!
+    expect(qq.status).toBe('ok')
+    expect(qq.note).toBe('原位置的旧文件还在 C 盘，没省出空间')
+    expect(store.freedBytes).toBe(0)
+  })
+
+  it('undo 部分失败后再次恢复只重试未还原项并最终回到 idle', async () => {
+    const store = useHomeStore()
+    await ready(store)
+    await store.startMigrate()
+    mocks.startRestore.mockRejectedValueOnce(new Error('store 错误: 磁盘只读'))
+    await store.undo()
+    expect(store.phase).toBe('done')
+    expect(store.undoFailures).toHaveLength(1)
+    expect(store.items.filter((i) => i.status === 'restored')).toHaveLength(1)
+
+    await store.undo()
+    expect(mocks.startRestore).toHaveBeenCalledTimes(3)
+    expect(store.phase).toBe('idle')
+    expect(store.statusMessage).toBe('已恢复原状')
+  })
+
+  it('undo 还原时 C 盘空间不足提示 C 盘空间不够', async () => {
+    const store = useHomeStore()
+    await ready(store)
+    await store.startMigrate()
+    mocks.startRestore.mockRejectedValueOnce(new Error('Win32 错误: 磁盘空间不足。 (os error 112)'))
+    await store.undo()
+
+    expect(store.undoFailures[0]).toContain('C 盘空间不够，没法把文件搬回来')
+  })
+
+  it('打开回收站失败时显示人话错误', async () => {
+    const store = useHomeStore()
+    mocks.openRecycleBin.mockRejectedValueOnce(new Error('Win32 错误: 打开回收站失败'))
+    await store.openRecycleBin()
+    expect(store.error).toBe('出了点问题，请再试一次')
   })
 
   it('startMigrate 抛错且无记录记失败，继续下一项', async () => {

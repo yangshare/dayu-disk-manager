@@ -8,6 +8,7 @@ const mocks = vi.hoisted(() => ({
   listLinks: vi.fn(),
   startRestore: vi.fn(),
   breakLink: vi.fn(),
+  getRecoveryAdvice: vi.fn(),
   onProgress: vi.fn(),
 }))
 
@@ -16,6 +17,7 @@ vi.mock('../ipc/invoke', () => ({
     listLinks: mocks.listLinks,
     startRestore: mocks.startRestore,
     breakLink: mocks.breakLink,
+    getRecoveryAdvice: mocks.getRecoveryAdvice,
   },
 }))
 
@@ -29,6 +31,7 @@ beforeEach(() => {
   mocks.listLinks.mockResolvedValue([])
   mocks.startRestore.mockResolvedValue(true)
   mocks.breakLink.mockResolvedValue(true)
+  mocks.getRecoveryAdvice.mockResolvedValue([])
   mocks.onProgress.mockImplementation(async (handler: (event: ProgressEvent) => void) => {
     progressHandler = handler
     return vi.fn()
@@ -76,5 +79,14 @@ describe('links store', () => {
 
     expect(store.result).toEqual({ ok: false, message: '还原失败：任务冲突' })
     expect(store.running).toBe(false)
+  })
+
+  it('refresh 读取待恢复任务建议', async () => {
+    mocks.getRecoveryAdvice.mockResolvedValueOnce([['m1', 'copied', '清 tmp 可重试']])
+    const store = useLinksStore()
+
+    await store.refresh()
+
+    expect(store.advice).toEqual([['m1', 'copied', '清 tmp 可重试']])
   })
 })

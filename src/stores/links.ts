@@ -7,6 +7,7 @@ import { logger } from '../ipc/log'
 
 export const useLinksStore = defineStore('links', () => {
   const items = ref<LinkItem[]>([])
+  const advice = ref<[string, string, string][]>([])
   const loading = ref(false)
   const error = ref<string | null>(null)
   const running = ref(false)
@@ -18,7 +19,14 @@ export const useLinksStore = defineStore('links', () => {
 
   async function refresh() {
     loading.value = true; error.value = null
-    try { items.value = await ipc.listLinks() }
+    try {
+      const [links, recovery] = await Promise.all([
+        ipc.listLinks(),
+        ipc.getRecoveryAdvice().catch(() => [] as [string, string, string][]),
+      ])
+      items.value = links
+      advice.value = recovery
+    }
     catch (e) {
       logger.error(`加载链接列表失败: ${String(e)}`)
       error.value = String(e)
@@ -72,7 +80,7 @@ export const useLinksStore = defineStore('links', () => {
   }
 
   return {
-    items, loading, error, running, activeRestoreId, progress, result,
+    items, advice, loading, error, running, activeRestoreId, progress, result,
     refresh, restore, breakLink, cleanup,
   }
 })

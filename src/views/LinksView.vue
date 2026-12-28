@@ -20,6 +20,14 @@ function onBreak(id: string) {
     </header>
     <div v-if="store.error" class="notice notice-error">{{ store.error }}</div>
     <ProgressStage :progress="store.progress" operation="restore" />
+    <section v-if="store.advice.length > 0" class="notice notice-warn recovery-advice" data-testid="links-recovery-advice">
+      <strong>有未完成的搬家任务，需要手动处理：</strong>
+      <ul>
+        <li v-for="(item, i) in store.advice" :key="i">
+          {{ item[0] }} · {{ item[2] }}（阶段：{{ item[1] }}）
+        </li>
+      </ul>
+    </section>
     <div v-if="store.result" class="notice" :class="store.result.ok ? 'notice-success' : 'notice-error'">{{ store.result.message }}</div>
     <section class="results-panel links-panel">
       <div class="results-toolbar">
@@ -51,6 +59,8 @@ function onBreak(id: string) {
 .actions { display: flex; gap: 7px; white-space: nowrap; }
 .tag.ok { color: #18794e; background: #e8f8ef; } .tag.warn { color: #a96800; background: #fff3d8; } .tag.err { color: #b42318; background: #ffe4e1; }
 .notice-success { color: #18794e; background: #edf9f2; border: 1px solid #c9efd9; }
+.recovery-advice { color: #a96800; background: #fff3d8; border: 1px solid #f0d9a8; }
+.recovery-advice ul { margin: 8px 0 0; padding-left: 18px; }
 .spinning { animation: spin 1s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
 </style>
